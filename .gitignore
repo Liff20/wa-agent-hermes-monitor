@@ -1,0 +1,22 @@
+# credentials & data — NEVER commit
+auth/
+auth.old/
+store.db
+store.db-shm
+store.db-wal
+*.db
+*.db-shm
+*.db-wal
+qr-latest.png
+qr-latest.txt
+groups.json
+reports/
+logs/
+config.json
+
+# deps
+node_modules/
+npm-debug.log*
+
+# OS
+.DS_Store

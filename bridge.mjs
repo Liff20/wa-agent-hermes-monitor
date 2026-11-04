@@ -1,0 +1,384 @@
+// WhatsApp group monitor bridge — links as a WhatsApp Web device (Baileys),
+// stores every group message into store.db, keeps itself alive.
+import makeWASocket, {
+  useMultiFileAuthState,
+  DisconnectReason,
+  fetchLatestBaileysVersion,
+  Browsers,
+} from '@whiskeysockets/baileys';
+import QRCode from 'qrcode';
+import http from 'node:http';
+import fs from 'node:fs';
+import path from 'node:path';
+import { ROOT, openDb, upsertChat, insertMessage, setState, getState } from './db.mjs';
+
+const AUTH_DIR = path.join(ROOT, 'auth');
+const QR_PNG = path.join(ROOT, 'qr-latest.png');
+const QR_RAW = path.join(ROOT, 'qr-latest.txt');
+const LOG = path.join(ROOT, 'logs', 'bridge.log');
+
+const db = openDb();
+const log = (...a) => {
+  const line = `[${new Date().toISOString()}] ${a.join(' ')}`;
+  console.log(line);
+  fs.appendFileSync(LOG, line + '\n');
+};
+
+// ---- monitored groups: empty list = all groups ----
+const CONFIG = path.join(ROOT, 'config.json');
+function loadConfig() {
+  try { return JSON.parse(fs.readFileSync(CONFIG, 'utf8')); } catch { return { groups: [] }; }
+}
+
+// A group is watched if it matches an exact name in `groups` or any regex in `patterns`.
+// Empty config = watch everything.
+function groupAllowed(name) {
+  const cfg = loadConfig();
+  const names = (cfg.groups ?? []).map((s) => s.toLowerCase().trim());
+  const pats = cfg.patterns ?? [];
+  if (!names.length && !pats.length) return true;
+  if (!name) return true; // metadata not loaded yet — keep, filter later in digest
+  if (names.includes(name.toLowerCase().trim())) return true;
+  return pats.some((p) => { try { return new RegExp(p, 'i').test(name); } catch { return false; } });
+}
+
+function bodyOf(msg) {
+  if (!msg) return { body: null, kind: 'unknown' };
+  const m = msg.ephemeralMessage?.message ?? msg.viewOnceMessage?.message ?? msg.viewOnceMessageV2?.message ?? msg;
+  if (m.conversation) return { body: m.conversation, kind: 'text' };
+  if (m.extendedTextMessage?.text) return { body: m.extendedTextMessage.text, kind: 'text' };
+  if (m.imageMessage) return { body: m.imageMessage.caption || '[foto]', kind: 'image' };
+  if (m.videoMessage) return { body: m.videoMessage.caption || '[video]', kind: 'video' };
+  if (m.audioMessage) return { body: '[voice note]', kind: 'audio' };
+  if (m.documentMessage) return { body: m.documentMessage.fileName || '[dokumen]', kind: 'document' };
+  if (m.stickerMessage) return { body: '[stiker]', kind: 'sticker' };
+  if (m.locationMessage || m.liveLocationMessage) return { body: '[lokasi]', kind: 'location' };
+  if (m.contactMessage || m.contactsArrayMessage) return { body: '[kontak]', kind: 'contact' };
+  if (m.pollCreationMessage || m.pollCreationMessageV3) return { body: `[poll] ${m.pollCreationMessage?.name ?? ''}`, kind: 'poll' };
+  if (m.reactionMessage) return { body: `[reaksi ${m.reactionMessage.text}]`, kind: 'reaction' };
+  if (m.protocolMessage) return { body: null, kind: 'protocol' };
+  if (m.senderKeyDistributionMessage) return { body: null, kind: 'protocol' };
+  return { body: '[pesan lain]', kind: 'other' };
+}
+
+const groupCache = new Map(); // jid -> { name, participants: Map(jid->name) }
+
+async function refreshGroups(sock) {
+  try {
+    const all = await sock.groupFetchAllParticipating();
+    for (const [jid, meta] of Object.entries(all)) {
+      const participants = new Map();
+      for (const p of meta.participants ?? []) {
+        const phone = p.phoneNumber || (p.id?.endsWith('@s.whatsapp.net') ? p.id : null);
+        const nm = p.name || p.notify || null;
+        participants.set(p.id, nm || phone || null);
+        db.prepare(
+          `INSERT INTO participants (group_jid, jid, name, phone, updated) VALUES (?,?,?,?,?)
+           ON CONFLICT(group_jid, jid) DO UPDATE SET
+             name=COALESCE(excluded.name, participants.name),
+             phone=COALESCE(excluded.phone, participants.phone),
+             updated=excluded.updated`
+        ).run(jid, p.id, nm, phone, Date.now());
+      }
+      if (!globalThis.__sampledParticipant) {
+        globalThis.__sampledParticipant = true;
+        log('sample participant:', JSON.stringify(meta.participants?.[0]));
+      }
+      groupCache.set(jid, { name: meta.subject, participants });
+      upsertChat(db, jid, meta.subject, true);
+      db.prepare(`UPDATE messages SET chat_name=? WHERE chat_jid=? AND (chat_name IS NULL OR chat_name='')`)
+        .run(meta.subject, jid);
+    }
+    const list = [...groupCache.entries()].map(([jid, v]) => ({
+      jid, name: v.name, members: v.participants.size,
+    })).sort((a, b) => a.name.localeCompare(b.name));
+    fs.writeFileSync(path.join(ROOT, 'groups.json'), JSON.stringify(list, null, 2));
+    log(`groups refreshed: ${list.length}`);
+    return list;
+  } catch (e) {
+    log('refreshGroups failed:', e.message);
+    return [];
+  }
+}
+
+function upsertContacts(list) {
+  let n = 0;
+  for (const c of list ?? []) {
+    if (!c?.id) continue;
+    db.prepare(
+      `INSERT INTO contacts (id, name, notify, lid, phone, updated) VALUES (?,?,?,?,?,?)
+       ON CONFLICT(id) DO UPDATE SET
+         name=COALESCE(excluded.name, contacts.name),
+         notify=COALESCE(excluded.notify, contacts.notify),
+         lid=COALESCE(excluded.lid, contacts.lid),
+         phone=COALESCE(excluded.phone, contacts.phone),
+         updated=excluded.updated`
+    ).run(c.id, c.name ?? null, c.notify ?? null, c.lid ?? null, c.phoneNumber ?? null, Date.now());
+    n++;
+  }
+  return n;
+}
+
+function senderNameFor(chatJid, senderJid, pushName) {
+  const g = groupCache.get(chatJid);
+  const fromMeta = g?.participants.get(senderJid);
+  if (fromMeta && !/^\d+$/.test(fromMeta)) return fromMeta;
+  const row = db.prepare(`SELECT name, notify, phone FROM contacts WHERE id=?`).get(senderJid);
+  const c = row ? (row.name || row.notify || row.phone) : null;
+  if (c) return c;
+  if (pushName) return pushName;
+  if (fromMeta) return fromMeta;
+  return senderJid?.split('@')[0] || 'unknown';
+}
+
+let reconnectDelay = 3000;
+let currentQR = null;
+let connected = false;
+let sockRef = null;
+
+// Outbox: reports are queued in SQLite and flushed whenever the socket is up,
+// so a report composed while the Mac slept still arrives once it reconnects.
+async function flushOutbox() {
+  if (!sockRef || !connected) return 0;
+  const rows = db.prepare(`SELECT id, jid, text FROM outbox WHERE sent_at IS NULL ORDER BY id LIMIT 20`).all();
+  let sent = 0;
+  for (const r of rows) {
+    try {
+      await sockRef.sendMessage(r.jid, { text: r.text });
+      db.prepare(`UPDATE outbox SET sent_at=? WHERE id=?`).run(Date.now(), r.id);
+      log('outbox sent id=', r.id, 'chars=', r.text.length);
+      sent++;
+    } catch (e) {
+      log('outbox send FAILED id=', r.id, e.message);
+      break;
+    }
+  }
+  return sent;
+}
+
+function enqueue(jid, text) {
+  db.prepare(`INSERT INTO outbox (jid, text, created) VALUES (?,?,?)`).run(jid, text, Date.now());
+  return db.prepare(`SELECT last_insert_rowid() AS id`).get().id;
+}
+
+function selfJid() {
+  const id = getState(db, 'my_jid') || '';
+  const num = id.split(':')[0].split('@')[0];
+  return num ? `${num}@s.whatsapp.net` : null;
+}
+
+async function start() {
+  const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
+  const { version } = await fetchLatestBaileysVersion();
+  const sock = makeWASocket({
+    version,
+    auth: state,
+    browser: Browsers.macOS('Desktop'),
+    syncFullHistory: false, // history:false → WhatsApp still pushes the recent bundle on link,
+    markOnlineOnConnect: false,
+    getMessage: async () => undefined,
+  });
+
+  sock.ev.on('creds.update', saveCreds);
+
+  sock.ev.on('connection.update', async (u) => {
+    const { connection, lastDisconnect, qr } = u;
+    if (qr) {
+      currentQR = qr;
+      try {
+        await QRCode.toFile(QR_PNG, qr, { width: 720, margin: 2 });
+        fs.writeFileSync(QR_RAW, qr);
+        log('QR_READY -> ' + QR_PNG);
+      } catch (e) { log('qr write failed', e.message); }
+    }
+    if (connection === 'open') {
+      reconnectDelay = 3000;
+      connected = true;
+      sockRef = sock;
+      currentQR = null;
+      log('CONNECTED as', sock.user?.id);
+      try { fs.rmSync(QR_PNG, { force: true }); fs.rmSync(QR_RAW, { force: true }); } catch {}
+      setState(db, 'last_connect', new Date().toISOString());
+      setState(db, 'heartbeat', Date.now());
+      if (sock.user?.id) setState(db, 'my_jid', sock.user.id);
+      const groups = await refreshGroups(sock);
+      const cfg = loadConfig();
+      const watched = cfg.groups?.length ? cfg.groups : (cfg.patterns?.length ? 'pola: ' + cfg.patterns.join(' | ') : 'SEMUA GRUP');
+      log('watching:', JSON.stringify(watched), '| groups known:', groups.length);
+      flushOutbox().catch(() => {});
+      // refresh group metadata every 30 min
+      setInterval(() => refreshGroups(sock), 30 * 60 * 1000);
+    }
+    if (connection === 'close') {
+      connected = false;
+      const code = lastDisconnect?.error?.output?.statusCode;
+      const loggedOut = code === DisconnectReason.loggedOut;
+      log('DISCONNECTED code=', code, 'loggedOut=', loggedOut);
+      if (!loggedOut) {
+        setTimeout(start, reconnectDelay);
+        reconnectDelay = Math.min(reconnectDelay * 2, 60000);
+      } else {
+        log('LOGGED_OUT — scan QR again (auth dir cleared)');
+        fs.rmSync(AUTH_DIR, { recursive: true, force: true });
+        setTimeout(start, 5000);
+      }
+    }
+  });
+
+  sock.ev.on('messages.upsert', async ({ messages, type }) => {
+    if (type !== 'notify' && type !== 'append') return;
+    for (const m of messages) {
+      const jid = m.key?.remoteJid;
+      if (!jid || !jid.endsWith('@g.us')) continue;
+      const { body, kind } = bodyOf(m.message);
+      if (!body) continue;
+      const cfg = loadConfig();
+      const g = groupCache.get(jid);
+      const gname = g?.name ?? null;
+      if (!groupAllowed(gname)) continue;
+      const ts = Number(m.messageTimestamp ?? Math.floor(Date.now() / 1000)) * 1000;
+      const sender = m.key.participant || m.participant || jid;
+      insertMessage(db, {
+        id: m.key.id,
+        chat_jid: jid,
+        chat_name: gname,
+        sender_jid: sender,
+        sender_name: senderNameFor(jid, sender, m.pushName),
+        ts,
+        body,
+        kind,
+        quoted_id: m.message?.extendedTextMessage?.contextInfo?.stanzaId ?? null,
+        from_me: !!m.key.fromMe,
+      });
+    }
+  });
+
+  // Backfill: WhatsApp pushes older messages on a fresh link (syncFullHistory) or after a
+  // long disconnect. Store group messages so past windows become reportable.
+  sock.ev.on('messaging-history.set', ({ messages, chats, isLatest, progress, syncType, contacts }) => {
+    let stored = 0, scanned = 0;
+    const nc = upsertContacts(contacts);
+    log('history contacts stored:', nc);
+    for (const m of messages ?? []) {
+      const jid = m.key?.remoteJid;
+      if (!jid || !jid.endsWith('@g.us')) continue;
+      scanned++;
+      const { body, kind } = bodyOf(m.message);
+      if (!body) continue;
+      const gname = groupCache.get(jid)?.name ?? null;
+      if (!groupAllowed(gname)) continue;
+      const ts = Number(m.messageTimestamp ?? 0) * 1000;
+      if (!ts) continue;
+      const sender = m.key.participant || m.participant || jid;
+      insertMessage(db, {
+        id: m.key.id, chat_jid: jid, chat_name: gname,
+        sender_jid: sender, sender_name: senderNameFor(jid, sender, m.pushName),
+        ts, body, kind,
+        quoted_id: m.message?.extendedTextMessage?.contextInfo?.stanzaId ?? null,
+        from_me: !!m.key.fromMe,
+      });
+      stored++;
+    }
+    log('history sync', JSON.stringify({ stored, scanned, isLatest, syncType }));
+    setState(db, 'last_history_sync', new Date().toISOString());
+  });
+
+  sock.ev.on('contacts.upsert', (l) => log('contacts.upsert stored:', upsertContacts(l)));
+  sock.ev.on('contacts.update', (l) => log('contacts.update stored:', upsertContacts(l)));
+
+  return sock;
+}
+
+// ---- live QR page (defeats the ~20s QR expiry: the browser always shows the newest one) ----
+const PORT = 8787;
+const PAGE = `<!doctype html><html lang="id"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Link WhatsApp — Monitor</title>
+<style>
+ :root{color-scheme:dark}
+ body{margin:0;min-height:100vh;display:grid;place-items:center;background:#0b0b0d;color:#e8e8ea;
+      font:15px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;text-align:center;padding:24px}
+ .card{background:#141417;border:1px solid #26262b;border-radius:18px;padding:28px 32px;max-width:460px}
+ h1{font-size:18px;margin:0 0 6px;font-weight:600}
+ p{margin:6px 0;color:#9a9aa2;font-size:13px}
+ img{width:280px;height:280px;background:#fff;border-radius:12px;padding:10px;margin:14px 0}
+ ol{text-align:left;color:#c9c9d1;font-size:13px;margin:14px 0 0;padding-left:20px}
+ li{margin:4px 0}
+ #st{font-size:13px;color:#7bd88f;min-height:18px}
+ .ok img,.ok ol,.ok p.scan{display:none}
+</style>
+<div class="card" id="c">
+  <h1 id="t">Tautkan WhatsApp</h1>
+  <p class="scan">QR ini otomatis diperbarui — scan kapan pun, tidak akan kedaluwarsa.</p>
+  <img id="qr" src="/qr.png" alt="QR">
+  <ol>
+    <li>Buka WhatsApp di HP</li>
+    <li>Pengaturan → <b>Perangkat tertaut</b></li>
+    <li><b>Tautkan perangkat</b> → scan QR di atas</li>
+  </ol>
+  <div id="st"></div>
+</div>
+<script>
+const qr=document.getElementById('qr'),c=document.getElementById('c'),t=document.getElementById('t'),st=document.getElementById('st');
+setInterval(()=>{qr.src='/qr.png?t='+Date.now()},2000);
+async function poll(){
+  try{
+    const s=await (await fetch('/status?t='+Date.now())).json();
+    if(s.connected){c.classList.add('ok');t.textContent='Tertaut \\u2713';st.textContent=(s.groups||0)+' grup terdeteksi. Halaman ini boleh ditutup.';}
+    else{st.textContent=s.qr_available?'Menunggu scan\\u2026':'Menyiapkan QR\\u2026';}
+  }catch(e){st.textContent='bridge tidak merespons';}
+}
+setInterval(poll,2000);poll();
+</script></html>`;
+
+http.createServer(async (req, res) => {
+  const u = new URL(req.url, 'http://127.0.0.1');
+  if (u.pathname === '/qr.png') {
+    if (!currentQR) { res.writeHead(404, { 'Content-Type': 'text/plain' }); return res.end('no-qr'); }
+    try {
+      const buf = await QRCode.toBuffer(currentQR, { width: 640, margin: 2 });
+      res.writeHead(200, { 'Content-Type': 'image/png', 'Cache-Control': 'no-store, max-age=0' });
+      return res.end(buf);
+    } catch (e) { res.writeHead(500); return res.end(String(e.message)); }
+  }
+  if (u.pathname === '/send' && req.method === 'POST') {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const raw = Buffer.concat(chunks).toString('utf8');
+    let text = raw, jid = null;
+    try {
+      const j = JSON.parse(raw);
+      if (typeof j === 'object' && j !== null) { text = j.text ?? ''; jid = j.jid ?? null; }
+    } catch { /* plain text body is fine */ }
+    const to = jid || selfJid();
+    if (!text.trim() || !to) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({ ok: false, error: 'text and target are required' }));
+    }
+    const id = enqueue(to, text.trim());
+    const sentNow = await flushOutbox();
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    return res.end(JSON.stringify({ ok: true, queued_id: id, to, sent_now: sentNow, connected }));
+  }
+  if (u.pathname === '/status') {
+    res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+    return res.end(JSON.stringify({
+      connected, qr_available: !!currentQR, groups: groupCache.size,
+      last_connect: getState(db, 'last_connect'),
+    }));
+  }
+  res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+  res.end(PAGE);
+}).listen(PORT, '127.0.0.1', () => log(`QR page -> http://127.0.0.1:${PORT}`));
+
+// retry anything still queued (bridge was down when the report was written)
+setInterval(() => { flushOutbox().catch(() => {}); }, 90 * 1000);
+
+// heartbeat: lets the digest tell "quiet day" apart from "monitoring dead"
+setInterval(() => { if (connected) setState(db, 'heartbeat', Date.now()); }, 60 * 1000);
+
+process.on('unhandledRejection', (e) => log('unhandledRejection', e?.message ?? String(e)));
+process.on('uncaughtException', (e) => log('uncaughtException', e?.stack ?? String(e)));
+
+log('bridge starting, db=', path.relative(ROOT, 'store.db'), 'last_connect=', getState(db, 'last_connect'));
+start();
