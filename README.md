@@ -42,6 +42,8 @@ Dependensi npm hanya dua: `@whiskeysockets/baileys` dan `qrcode`.
 
 ## 2. Instalasi
 
+> **Menyerahkan pemasangan ke agen AI?** Pakai [`docs/PROMPT-SETUP.md`](docs/PROMPT-SETUP.md) — prompt siap copy-paste yang memandu agen dari clone sampai laporan pertama terkirim.
+
 ```bash
 git clone <repo-ini> whatsapp-monitor
 cd whatsapp-monitor
@@ -61,6 +63,7 @@ whatsapp-monitor/
 ├── send-report.sh      # kirim file laporan ke WhatsApp lewat bridge
 ├── doctor.sh           # cek kesehatan sistem
 ├── doctor-db.mjs       # bagian database dari doctor.sh
+├── docs/PROMPT-SETUP.md # prompt copy-paste untuk memasang lewat agen AI
 ├── config.json         # grup yang dipantau (jangan di-commit)
 ├── auth/               # kredensial hasil scan QR (JANGAN di-commit, jangan dibagikan)
 ├── store.db            # database pesan (jangan di-commit)
