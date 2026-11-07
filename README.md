@@ -26,6 +26,136 @@ Dibangun tanpa WhatsApp Business API — perangkat ditautkan sebagai **WhatsApp 
 
 ---
 
+## Arsitektur
+
+Sistem ini **tiga proses/komponen terpisah yang saling lepas** (loosely coupled). Tidak ada satu pun yang saling memanggil secara langsung lewat kode; semuanya berkomunikasi lewat **SQLite** dan **HTTP lokal**. Konsekuensinya: bridge boleh mati tanpa membuat penjadwal ikut mati, dan bagian laporan bisa diganti tanpa menyentuh perekam.
+
+### Komponen
+
+| Komponen | Berkas | Proses | Tanggung jawab | Boleh mati? |
+|---|---|---|---|---|
+| **Bridge** | `bridge.mjs` | satu proses Node, hidup terus | socket WhatsApp, menulis setiap pesan grup ke DB, HTTP `:8787` (QR/status/send), outbox, heartbeat | ya — pesan baru hilang sampai hidup lagi |
+| **Penyimpanan** | `store.db` | dibuka dua proses (WAL) | satu-satunya titik temu antar-komponen | tidak — ini state sebenarnya |
+| **Digest** | `digest.mjs` | proses pendek, sekali jalan | membaca DB untuk satu rentang waktu → JSON (transcript, peserta, pertanyaan belum dijawab, peringatan cakupan) | ya — tidak dipanggil, tidak ada laporan |
+| **Penjadwal** | Hermes cron | mengikuti gateway | memicu digest pada jam tertentu, meneruskan JSON ke LLM, menyimpan teks laporan | ya — jadwal terlewat (menyusul saat hidup) |
+| **Pengirim** | `send-report.sh` → `POST /send` | bagian dari bridge | menaruh laporan di `outbox` lalu mengirim ke WhatsApp | tidak bisa tanpa bridge |
+
+### Alur A — perekaman (selalu berjalan)
+
+```
+WhatsApp server
+   │  (socket terenkripsi, perangkat tertaut)
+   ▼
+bridge.mjs  ── messages.upsert ──►  filter: hanya @g.us + cocok config
+   │                                      │
+   │                                      ├─ nama pengirim: metadata grup → contacts → pushName
+   │                                      └─ INSERT OR IGNORE ke messages (id pesan = idempotensi)
+   ▼
+store.db  ◄── juga: contacts.upsert, messaging-history.set (backfill), refresh metadata tiap 30 menit
+```
+
+Tiga detail yang menentukan keandalan:
+
+1. **Idempotensi lewat `messages.id`** — WhatsApp bisa mengirim ulang stanza yang sama (reconnect, history sync, `append`). `INSERT OR IGNORE` membuat duplikat tidak mungkin.
+2. **Nama pengirim diselesaikan berlapis** — metadata grup → tabel `contacts` → `pushName` pesan → nomor telepon. Di era LID, `participant.id` bukan nomor telepon; nomor diambil dari `phoneNumber`.
+3. **Backfill hanya saat tautan** — `messaging-history.set` membawa bundel riwayat yang dikirim WhatsApp ketika perangkat baru dipasangkan. Setelah itu tidak ada cara meminta ulang rentang tanggal tertentu (`fetchMessageHistory` butuh id pesan sebagai jangkar).
+
+### Alur B — pelaporan (terjadwal)
+
+```
+cron 16:00
+   │  menjalankan script wrapper
+   ▼
+digest.mjs --label sore
+   │  1. hitung jendela dari ANCHOR JAM DINDING (bukan "terakhir jalan")
+   │  2. query messages + chats + contacts dalam jendela
+   │  3. hitung "belum dijawab": pesan masuk setelah pesan terakhir SAYA (from_me)
+   │  4. cek heartbeat → coverage_warning kalau monitoring bolong
+   ▼
+JSON (stdout, tidak ditulis ke disk)
+   │  disuntikkan sebagai konteks ke prompt cron
+   ▼
+LLM (DeepSeek/OpenAI/dll)
+   │  menulis laporan Bahasa Indonesia + memutuskan apa yang mendesak
+   ▼
+reports/<label>-<tanggal>.md
+   │  ./send-report.sh
+   ▼
+POST /send  ──► outbox (SQLite) ──► terkirim saat connected
+```
+
+Empat keputusan desain di jalur ini, dan alasannya:
+
+| Keputusan | Alasan |
+|---|---|
+| Jendela waktu dari **anchor jam dinding** (16:00 kemarin, 22:00, dst.) | Kalau start dihitung dari "last run", satu kali job gagal/tertunda akan diam-diam memakan atau menggandakan berjam-jam pesan. Anchor membuat setiap run idempoten. |
+| **`from_me` dihitung di SQL, bukan oleh LLM** | "Siapa yang masih menunggu jawaban" adalah pertanyaan deterministik. Menyerahkannya ke LLM berarti bisa salah hitung dan tidak bisa diuji. |
+| Laporan disimpan ke **file dulu**, lalu dikirim | Kalau pengiriman gagal, isi laporan tidak hilang; tinggal kirim ulang. Arsipnya juga jadi jejak audit. |
+| Kirim lewat **`outbox`**, bukan langsung dari proses cron | Bridge bisa sedang mati saat laporan dibuat (Mac tidur). Outbox membuat pengiriman tertunda, bukan hilang. |
+
+### Batas privasi — apa yang keluar dari mesin ini
+
+Ini penting kalau dipakai untuk orang lain:
+
+| Data | Tinggal di mesin | Dikirim keluar | Ke mana |
+|---|---|---|---|
+| Seluruh isi pesan (`store.db`) | ✅ | ❌ | — |
+| Kredensial sesi (`auth/`) | ✅ | ❌ | — |
+| **Transkrip jendela laporan (JSON digest)** | — | ✅ | penyedia LLM yang dipakai (DeepSeek/OpenAI/…) saat job cron jalan |
+| Teks laporan final | ✅ (di `reports/`) | ✅ | WhatsApp (chat pribadi pemilik akun) |
+
+Artinya: **isi percakapan grup yang masuk laporan ikut terkirim ke penyedia model.** Kalau itu tidak bisa diterima, matikan lapisan LLM (pakai `digest.mjs` mentah saja) atau pakai model lokal.
+
+### Siklus hidup bridge
+
+```
+        start
+          │
+          ▼
+     connecting ──qr──► QR ditampilkan (halaman :8787)
+          │                      │ discan
+          │                      ▼
+          │                   open  ──► refresh grup, flush outbox, heartbeat tiap 60 dtk
+          │                      │
+          │                      │ close
+          ▼                      ▼
+     close(code) ◄──────────────┘
+          │  408/428/440/515 → reconnect (backoff 3s → 60s)
+          │  loggedOut       → hapus auth/, mulai dari QR lagi
+          ▼
+     (tidur, tunggu timer)
+```
+
+Kode yang akan muncul di `logs/bridge.log`:
+
+| Kode | Arti | Tindakan |
+|---|---|---|
+| `515` | restart setelah pairing berhasil | normal, abaikan |
+| `408` | timeout / koneksi diambil alih | reconnect otomatis |
+| `440` | **sesi bentrok** — dua proses memakai `auth/` sama | matikan duplikat (`pgrep -fl bridge.mjs`) |
+| `428` | handshake ditolak | restart sekali; kalau berulang, log error lengkap |
+| `401`/`loggedOut` | perangkat di-unlink dari HP | scan QR ulang |
+
+### Model konkurensi
+
+- Satu event loop Node; semua penulisan DB terjadi di handler socket (sinkron, cepat, `INSERT OR IGNORE`).
+- **Satu bridge per folder `auth/`** — aturan keras. Dua proses = perang sesi (`440`).
+- `digest.mjs` membuka DB mode baca-tulis dalam mode WAL, jadi bisa membaca saat bridge menulis tanpa saling mengunci.
+- Semua waktu disimpan sebagai epoch milidetik UTC; penggeseran ke WIB dilakukan saat **menampilkan**, bukan saat menyimpan.
+
+### Titik ekstensi
+
+| Mau menambah | Sentuh apa | Jangan sentuh |
+|---|---|---|
+| Sumber pesan lain (Telegram, Slack) | komponen baru yang menulis ke `store.db` dengan skema sama | `bridge.mjs` |
+| Format laporan lain (PDF, Notion, Sheets) | tahap setelah LLM menulis | `digest.mjs` |
+| Ringkasan tanpa LLM | konsumen baru atas JSON `digest.mjs` | skema DB |
+| Multi-akun | satu folder `instances/<nama>/` + port berbeda | kontrak `/status` dan `/send` |
+
+Kontrak yang sebaiknya dijaga: **skema tabel**, **bentuk JSON `digest.mjs`**, dan **endpoint `/status` + `/send`**. Tiga hal itu adalah API internal sistem ini.
+
+---
+
 ## 1. Prasyarat
 
 | Kebutuhan | Versi / catatan |
