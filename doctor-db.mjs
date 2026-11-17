@@ -21,7 +21,11 @@ try {
   const pending = one('SELECT COUNT(*) c FROM outbox WHERE sent_at IS NULL')?.c ?? 0;
   const hb = Number(one("SELECT value FROM state WHERE key='heartbeat'")?.value ?? 0);
 
-  console.log(`✓ database  : ${total} pesan · ${groups} grup · ${today} pesan hari ini`);
+  console.log(`✓ database  : ${total} pesan · ${groups} chat · ${today} pesan hari ini`);
+  const byType = d.prepare(`
+    SELECT COALESCE(chat_type, CASE WHEN chat_jid LIKE '%@g.us' THEN 'group' ELSE 'personal' END) t, COUNT(*) n
+    FROM messages GROUP BY t ORDER BY n DESC`).all();
+  if (byType.length) console.log('  jenis chat: ' + byType.map((r) => `${r.t}=${r.n}`).join(' · '));
   if (pending) console.log(`! outbox    : ${pending} laporan belum terkirim (dikirim otomatis saat connected)`);
   if (!hb) {
     console.log('✗ heartbeat : belum pernah tercatat');

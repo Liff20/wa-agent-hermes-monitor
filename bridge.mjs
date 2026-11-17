@@ -24,22 +24,63 @@ const log = (...a) => {
   fs.appendFileSync(LOG, line + '\n');
 };
 
-// ---- monitored groups: empty list = all groups ----
+// ---- which chats are recorded ----
+// config.json may use the modern `watch` block (per chat type) or the legacy
+// groups/patterns pair, which only ever applied to groups.
 const CONFIG = path.join(ROOT, 'config.json');
 function loadConfig() {
-  try { return JSON.parse(fs.readFileSync(CONFIG, 'utf8')); } catch { return { groups: [] }; }
+  try { return JSON.parse(fs.readFileSync(CONFIG, 'utf8')); } catch { return {}; }
 }
 
-// A group is watched if it matches an exact name in `groups` or any regex in `patterns`.
-// Empty config = watch everything.
-function groupAllowed(name) {
-  const cfg = loadConfig();
-  const names = (cfg.groups ?? []).map((s) => s.toLowerCase().trim());
+function legacyWatch(cfg) {
+  const names = cfg.groups ?? [];
   const pats = cfg.patterns ?? [];
-  if (!names.length && !pats.length) return true;
-  if (!name) return true; // metadata not loaded yet — keep, filter later in digest
-  if (names.includes(name.toLowerCase().trim())) return true;
-  return pats.some((p) => { try { return new RegExp(p, 'i').test(name); } catch { return false; } });
+  const group = names.length ? { mode: 'allow', names }
+    : pats.length ? { mode: 'patterns', patterns: pats }
+      : { mode: 'all' };
+  return { group, community: group, channel: { mode: 'none' }, personal: { mode: 'none' } };
+}
+
+function watchFor(cfg) {
+  return cfg.watch ?? legacyWatch(cfg);
+}
+
+// Status/story broadcasts are never recorded; everything else can be.
+function isSupportedJid(jid) {
+  if (!jid) return false;
+  if (jid === 'status@broadcast' || jid.endsWith('@broadcast')) return false;
+  return jid.endsWith('@g.us') || jid.endsWith('@newsletter') || jid.endsWith('@s.whatsapp.net') || jid.endsWith('@lid');
+}
+
+function chatTypeOf(jid, meta) {
+  if (jid.endsWith('@newsletter')) return 'channel';
+  if (jid.endsWith('@g.us')) return (meta?.isCommunity || meta?.linkedParent) ? 'community' : 'group';
+  return 'personal';
+}
+
+// mode: all | none | allow (exact names) | patterns (regex)
+function chatAllowed(type, name) {
+  const rule = watchFor(loadConfig())[type] ?? { mode: 'none' };
+  if (rule.mode === 'none') return false;
+  if (rule.mode === 'all') return true;
+  if (!name) return true; // name not known yet — keep it, the digest filters again
+  const n = name.toLowerCase().trim();
+  if (rule.mode === 'allow') return (rule.names ?? []).some((x) => x.toLowerCase().trim() === n);
+  if (rule.mode === 'patterns') {
+    return (rule.patterns ?? []).some((p) => { try { return new RegExp(p, 'i').test(name); } catch { return false; } });
+  }
+  return true;
+}
+
+// Best name available for a chat: group metadata → chats table → pushName.
+function chatNameOf(jid, m) {
+  const g = groupCache.get(jid);
+  if (g?.name) return g.name;
+  const row = db.prepare(`SELECT name FROM chats WHERE jid=?`).get(jid);
+  if (row?.name) return row.name;
+  if (jid.endsWith('@g.us') || jid.endsWith('@newsletter')) return null;
+  const other = m?.pushName ? m.pushName : senderNameFor(jid, jid, null);
+  return other ?? null;
 }
 
 function bodyOf(msg) {
@@ -85,9 +126,11 @@ async function refreshGroups(sock) {
         log('sample participant:', JSON.stringify(meta.participants?.[0]));
       }
       groupCache.set(jid, { name: meta.subject, participants });
-      upsertChat(db, jid, meta.subject, true);
+      const gt = chatTypeOf(jid, meta);
+      upsertChat(db, jid, meta.subject, true, gt);
       db.prepare(`UPDATE messages SET chat_name=? WHERE chat_jid=? AND (chat_name IS NULL OR chat_name='')`)
         .run(meta.subject, jid);
+      db.prepare(`UPDATE messages SET chat_type=? WHERE chat_jid=?`).run(gt, jid);
     }
     const list = [...groupCache.entries()].map(([jid, v]) => ({
       jid, name: v.name, members: v.participants.size,
@@ -203,8 +246,9 @@ async function start() {
       if (sock.user?.id) setState(db, 'my_jid', sock.user.id);
       const groups = await refreshGroups(sock);
       const cfg = loadConfig();
-      const watched = cfg.groups?.length ? cfg.groups : (cfg.patterns?.length ? 'pola: ' + cfg.patterns.join(' | ') : 'SEMUA GRUP');
-      log('watching:', JSON.stringify(watched), '| groups known:', groups.length);
+      const w = watchFor(cfg);
+      const watched = Object.entries(w).map(([k, v]) => `${k}:${v.mode}`).join(' | ');
+      log('watching:', watched, '| groups known:', groups.length);
       flushOutbox().catch(() => {});
       // refresh group metadata every 30 min
       setInterval(() => refreshGroups(sock), 30 * 60 * 1000);
@@ -229,19 +273,20 @@ async function start() {
     if (type !== 'notify' && type !== 'append') return;
     for (const m of messages) {
       const jid = m.key?.remoteJid;
-      if (!jid || !jid.endsWith('@g.us')) continue;
+      if (!isSupportedJid(jid)) continue;
       const { body, kind } = bodyOf(m.message);
       if (!body) continue;
-      const cfg = loadConfig();
-      const g = groupCache.get(jid);
-      const gname = g?.name ?? null;
-      if (!groupAllowed(gname)) continue;
+      const ctype = chatTypeOf(jid, groupCache.get(jid));
+      const cname = chatNameOf(jid, m);
+      if (!chatAllowed(ctype, cname)) continue;
       const ts = Number(m.messageTimestamp ?? Math.floor(Date.now() / 1000)) * 1000;
-      const sender = m.key.participant || m.participant || jid;
+      // in a DM the "chat" and the "sender" are the same party
+      const sender = jid.endsWith('@g.us') ? (m.key.participant || m.participant || jid) : jid;
       insertMessage(db, {
         id: m.key.id,
         chat_jid: jid,
-        chat_name: gname,
+        chat_name: cname,
+        chat_type: ctype,
         sender_jid: sender,
         sender_name: senderNameFor(jid, sender, m.pushName),
         ts,
@@ -250,41 +295,63 @@ async function start() {
         quoted_id: m.message?.extendedTextMessage?.contextInfo?.stanzaId ?? null,
         from_me: !!m.key.fromMe,
       });
+      upsertChat(db, jid, cname, jid.endsWith('@g.us'), ctype);
     }
   });
 
   // Backfill: WhatsApp pushes older messages on a fresh link (syncFullHistory) or after a
   // long disconnect. Store group messages so past windows become reportable.
   sock.ev.on('messaging-history.set', ({ messages, chats, isLatest, progress, syncType, contacts }) => {
-    let stored = 0, scanned = 0;
+    let stored = 0, scanned = 0, chatRows = 0;
     const nc = upsertContacts(contacts);
     log('history contacts stored:', nc);
+    // chat names arrive here for every type (groups, channels, DMs)
+    for (const c of chats ?? []) {
+      const jid = c?.id;
+      if (!isSupportedJid(jid) || !c?.name) continue;
+      upsertChat(db, jid, c.name, jid.endsWith('@g.us'), chatTypeOf(jid, groupCache.get(jid)));
+      chatRows++;
+    }
     for (const m of messages ?? []) {
       const jid = m.key?.remoteJid;
-      if (!jid || !jid.endsWith('@g.us')) continue;
+      if (!isSupportedJid(jid)) continue;
       scanned++;
       const { body, kind } = bodyOf(m.message);
       if (!body) continue;
-      const gname = groupCache.get(jid)?.name ?? null;
-      if (!groupAllowed(gname)) continue;
+      const ctype = chatTypeOf(jid, groupCache.get(jid));
+      const cname = chatNameOf(jid, m);
+      if (!chatAllowed(ctype, cname)) continue;
       const ts = Number(m.messageTimestamp ?? 0) * 1000;
       if (!ts) continue;
-      const sender = m.key.participant || m.participant || jid;
+      const sender = jid.endsWith('@g.us') ? (m.key.participant || m.participant || jid) : jid;
       insertMessage(db, {
-        id: m.key.id, chat_jid: jid, chat_name: gname,
+        id: m.key.id, chat_jid: jid, chat_name: cname, chat_type: ctype,
         sender_jid: sender, sender_name: senderNameFor(jid, sender, m.pushName),
         ts, body, kind,
         quoted_id: m.message?.extendedTextMessage?.contextInfo?.stanzaId ?? null,
         from_me: !!m.key.fromMe,
       });
+      upsertChat(db, jid, cname, jid.endsWith('@g.us'), ctype);
       stored++;
     }
-    log('history sync', JSON.stringify({ stored, scanned, isLatest, syncType }));
+    log('history sync', JSON.stringify({ stored, scanned, chatRows, isLatest, syncType }));
     setState(db, 'last_history_sync', new Date().toISOString());
   });
 
   sock.ev.on('contacts.upsert', (l) => log('contacts.upsert stored:', upsertContacts(l)));
   sock.ev.on('contacts.update', (l) => log('contacts.update stored:', upsertContacts(l)));
+
+  // chat metadata (names, including channels/newsletters) can arrive at any time
+  const storeChats = (list) => {
+    for (const c of list ?? []) {
+      const jid = c?.id;
+      if (!isSupportedJid(jid) || !c?.name) continue;
+      upsertChat(db, jid, c.name, jid.endsWith('@g.us'), chatTypeOf(jid, groupCache.get(jid)));
+    }
+  };
+  sock.ev.on('chats.upsert', storeChats);
+  sock.ev.on('chats.update', storeChats);
+  sock.ev.on('chats.set', ({ chats: list } = {}) => storeChats(list));
 
   return sock;
 }

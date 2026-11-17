@@ -13,6 +13,7 @@ export function openDb() {
       id          TEXT PRIMARY KEY,
       chat_jid    TEXT NOT NULL,
       chat_name   TEXT,
+      chat_type   TEXT,
       sender_jid  TEXT,
       sender_name TEXT,
       ts          INTEGER NOT NULL,
@@ -58,22 +59,26 @@ export function openDb() {
   `);
   // migration: phone column on participants (added after the first version)
   try { db.exec(`ALTER TABLE participants ADD COLUMN phone TEXT`); } catch { /* already there */ }
+  // migration: chat_type (group | community | channel | personal) — added when all chat types became readable
+  try { db.exec(`ALTER TABLE messages ADD COLUMN chat_type TEXT`); } catch { /* already there */ }
+  try { db.exec(`ALTER TABLE chats ADD COLUMN chat_type TEXT`); } catch { /* already there */ }
   return db;
 }
 
-export function upsertChat(db, jid, name, isGroup) {
+export function upsertChat(db, jid, name, isGroup, chatType = null) {
   db.prepare(
-    `INSERT INTO chats (jid, name, is_group, seen_at) VALUES (?,?,?,?)
-     ON CONFLICT(jid) DO UPDATE SET name=COALESCE(excluded.name, chats.name), is_group=excluded.is_group, seen_at=excluded.seen_at`
-  ).run(jid, name ?? null, isGroup ? 1 : 0, Date.now());
+    `INSERT INTO chats (jid, name, is_group, chat_type, seen_at) VALUES (?,?,?,?,?)
+     ON CONFLICT(jid) DO UPDATE SET name=COALESCE(excluded.name, chats.name), is_group=excluded.is_group,
+       chat_type=COALESCE(excluded.chat_type, chats.chat_type), seen_at=excluded.seen_at`
+  ).run(jid, name ?? null, isGroup ? 1 : 0, chatType, Date.now());
 }
 
 export function insertMessage(db, m) {
   db.prepare(
-    `INSERT OR IGNORE INTO messages (id, chat_jid, chat_name, sender_jid, sender_name, ts, body, kind, quoted_id, from_me)
-     VALUES (?,?,?,?,?,?,?,?,?,?)`
+    `INSERT OR IGNORE INTO messages (id, chat_jid, chat_name, chat_type, sender_jid, sender_name, ts, body, kind, quoted_id, from_me)
+     VALUES (?,?,?,?,?,?,?,?,?,?,?)`
   ).run(
-    m.id, m.chat_jid, m.chat_name ?? null, m.sender_jid ?? null, m.sender_name ?? null,
+    m.id, m.chat_jid, m.chat_name ?? null, m.chat_type ?? null, m.sender_jid ?? null, m.sender_name ?? null,
     m.ts, m.body ?? null, m.kind ?? 'text', m.quoted_id ?? null, m.from_me ? 1 : 0
   );
 }

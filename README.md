@@ -46,7 +46,7 @@ Sistem ini **tiga proses/komponen terpisah yang saling lepas** (loosely coupled)
 WhatsApp server
    │  (socket terenkripsi, perangkat tertaut)
    ▼
-bridge.mjs  ── messages.upsert ──►  filter: hanya @g.us + cocok config
+bridge.mjs  ── messages.upsert ──►  filter: jenis chat diizinkan config + cocok aturan
    │                                      │
    │                                      ├─ nama pengirim: metadata grup → contacts → pushName
    │                                      └─ INSERT OR IGNORE ke messages (id pesan = idempotensi)
@@ -232,22 +232,51 @@ Kredensial tersimpan di `auth/`. Setelah ada isinya, bridge tidak perlu scan lag
 
 ```json
 {
-  "groups": [],
-  "patterns": ["BTD", "UGM[\\s\\-_]*AI", "UGMAI", "AITF"],
+  "watch": {
+    "group":     { "mode": "patterns", "patterns": ["BTD", "UGM[\\s\\-_]*AI", "UGMAI", "AITF"] },
+    "community": { "mode": "all" },
+    "channel":   { "mode": "all" },
+    "personal":  { "mode": "all" }
+  },
   "report_target": "self"
 }
 ```
 
-| Field | Arti |
+Empat jenis chat yang dikenali, berdasarkan JID-nya:
+
+| Jenis | Sumber | JID |
+|---|---|---|
+| `group` | grup biasa | `…@g.us` |
+| `community` | grup di bawah komunitas (punya `linkedParent`) | `…@g.us` |
+| `channel` | WhatsApp Channel / newsletter | `…@newsletter` |
+| `personal` | chat 1-on-1 | `…@s.whatsapp.net`, `…@lid` |
+
+Status/story (`status@broadcast`) **tidak pernah** direkam.
+
+Tiap jenis punya aturan sendiri, `mode`-nya salah satu dari:
+
+| `mode` | Arti |
 |---|---|
-| `groups` | Daftar **nama grup persis** yang dipantau. Kosong = tidak dipakai |
-| `patterns` | Daftar **regex** (case-insensitive) untuk mencocokkan nama grup. Cocok kalau grup sering berganti nama |
-| `report_target` | `"self"` = kirim ke chat pribadi pemilik akun |
+| `"all"` | rekam semua chat jenis itu |
+| `"none"` | jangan rekam (default aman untuk `channel` & `personal`) |
+| `"allow"` | rekam yang namanya persis ada di `names: [...]` |
+| `"patterns"` | rekam yang namanya cocok regex di `patterns: [...]` |
 
-Aturan pencocokan: nama grup cocok kalau ada di `groups` **atau** cocok salah satu `patterns`.
-Kalau **keduanya kosong**, semua grup dipantau.
+Contoh-contoh:
 
-Daftar nama grup yang terdeteksi ada di `groups.json` (dibuat otomatis saat connect, berisi `jid`, `name`, `members`). Pakai file itu untuk menyusun `patterns`.
+```jsonc
+// semua grup + semua DM, channel diabaikan
+{ "watch": { "group": {"mode":"all"}, "community": {"mode":"all"},
+             "channel": {"mode":"none"}, "personal": {"mode":"all"} } }
+
+// hanya 3 orang tertentu yang DM-nya direkam
+{ "watch": { "group": {"mode":"all"}, "personal":
+             { "mode":"allow", "names":["Bu Rustanti - Sekretariat UGM [TURT]", "dedieko"] } } }
+```
+
+Format lama (`groups` / `patterns` di level atas) **masih didukung**: otomatis dipetakan ke `watch.group` dan `watch.community`, sedangkan `channel`/`personal` dimatikan — supaya config lama tidak tiba-tiba merekam DM.
+
+Daftar grup yang terdeteksi ada di `groups.json` (dibuat otomatis saat connect, berisi `jid`, `name`, `members`). Pakai file itu untuk menyusun `patterns`.
 
 ```bash
 # lihat grup yang cocok dengan pola sekarang
@@ -255,6 +284,8 @@ node -e "const g=require('./groups.json');const p=[/BTD/i,/UGM[\s\-_]*AI/i];cons
 ```
 
 Perubahan `config.json` **langsung berlaku** untuk pesan baru (bridge membaca file setiap ada pesan). Tidak perlu restart.
+
+> ⚠️ **Privasi:** mengaktifkan `personal` berarti isi chat pribadi ikut tersimpan di `store.db` dan ikut masuk laporan kalau ada di jendela waktu — yang berarti ikut terkirim ke penyedia LLM saat job cron berjalan. Aktifkan hanya kalau kamu memang perlu, dan pertimbangkan `"mode":"allow"` untuk daftar orang tertentu saja.
 
 ---
 
@@ -374,9 +405,9 @@ loginctl enable-linger "$USER"     # agar tetap jalan walau tidak login
 ## 8. Skema database (`store.db`)
 
 ```sql
-messages(id PRIMARY KEY, chat_jid, chat_name, sender_jid, sender_name,
+messages(id PRIMARY KEY, chat_jid, chat_name, chat_type, sender_jid, sender_name,
          ts, body, kind, quoted_id, from_me)
-chats(jid PRIMARY KEY, name, is_group, seen_at)
+chats(jid PRIMARY KEY, name, is_group, chat_type, seen_at)
 participants(group_jid, jid, name, phone, updated)   -- PK (group_jid, jid)
 contacts(id PRIMARY KEY, name, notify, lid, phone, updated)
 outbox(id INTEGER PK AUTOINCREMENT, jid, text, created, sent_at)

@@ -19,8 +19,9 @@ fi
 if [ -f config.json ]; then
   printf "%s config    : " "$ok"; node -e "
     const c=require('./config.json');
-    const n=(c.groups||[]).length, p=(c.patterns||[]).length;
-    console.log(n||p? \`\${n} nama grup + \${p} pola regex\` : 'SEMUA grup dipantau');"
+    if(!c.watch){const n=(c.groups||[]).length,p=(c.patterns||[]).length;
+      console.log(n||p?'legacy: '+n+' nama + '+p+' pola (grup saja)':'SEMUA grup (legacy)');}
+    else console.log(Object.entries(c.watch).map(([k,v])=>k+':'+(v.mode||'?')).join(' | '));"
 else
   printf "%s config.json tidak ada (copy dari config.example.json)\n" "$bad"
 fi

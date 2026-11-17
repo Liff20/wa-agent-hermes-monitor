@@ -42,11 +42,11 @@ Kerjakan sampai selesai, satu langkah demi satu, dan laporkan hasil nyatanya
 6. PILIH GRUP
    - Tunggu log berisi `CONNECTED as ...` lalu `groups refreshed: N`.
    - Tampilkan daftar grup dari `groups.json` (nama + jumlah anggota).
-   - Tanya grup mana yang mau dipantau, atau apakah semua grup.
-   - Tulis jawabannya ke `config.json`:
-       "groups":   nama grup persis, atau
-       "patterns": regex nama grup (cocok kalau grup sering ganti nama).
-     Kosongkan keduanya kalau ingin semua grup.
+   - Tanya chat mana yang mau dipantau, atau apakah semua grup.
+   - Tulis jawabannya ke `config.json` memakai blok `watch`, per jenis chat
+     (`group`, `community`, `channel`, `personal`) dengan mode `all` / `none` / `allow` / `patterns`.
+     Default aman: channel & personal `none` — aktifkan hanya kalau saya minta eksplisit,
+     karena isi DM akan tersimpan dan ikut terkirim ke penyedia LLM saat laporan dibuat.
 
 7. VERIFIKASI DASAR
    - `./doctor.sh` harus menampilkan semua ✓ (bridge, whatsapp, database, heartbeat).

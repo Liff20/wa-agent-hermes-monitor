@@ -1,5 +1,9 @@
 {
-  "groups": [],
-  "patterns": [],
+  "watch": {
+    "group":     { "mode": "all" },
+    "community": { "mode": "all" },
+    "channel":   { "mode": "none" },
+    "personal":  { "mode": "none" }
+  },
   "report_target": "self"
 }

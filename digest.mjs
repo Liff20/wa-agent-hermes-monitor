@@ -77,20 +77,38 @@ const displayName = (jid, fallback) => {
   const num = String(jid || '').split('@')[0];
   return num ? 'ID ' + num : 'unknown';
 };
-let cfg = { groups: [] };
+let cfg = {};
 try { cfg = JSON.parse(fs.readFileSync(path.join(ROOT, 'config.json'), 'utf8')); } catch {}
-const names = (cfg.groups ?? []).map((s) => s.toLowerCase().trim());
-const pats = (cfg.patterns ?? []).map((p) => { try { return new RegExp(p, 'i'); } catch { return null; } }).filter(Boolean);
-const watching = names.length > 0 || pats.length > 0;
-const allow = (name) => {
-  if (!watching) return true;
-  const n = (name || '').toLowerCase().trim();
-  return names.includes(n) || pats.some((r) => r.test(name || ''));
+
+// same watch rules as the bridge: per chat type, mode all | none | allow | patterns
+function legacyWatch(c) {
+  const names = c.groups ?? [];
+  const pats = c.patterns ?? [];
+  const group = names.length ? { mode: 'allow', names }
+    : pats.length ? { mode: 'patterns', patterns: pats }
+      : { mode: 'all' };
+  return { group, community: group, channel: { mode: 'none' }, personal: { mode: 'none' } };
+}
+const WATCH = cfg.watch ?? legacyWatch(cfg);
+const watching = Object.values(WATCH).some((r) => r?.mode && r.mode !== 'none');
+
+const allow = (type, name) => {
+  const rule = WATCH[type] ?? { mode: 'none' };
+  if (rule.mode === 'none') return false;
+  if (rule.mode === 'all') return true;
+  if (!name) return true;
+  const n = name.toLowerCase().trim();
+  if (rule.mode === 'allow') return (rule.names ?? []).some((x) => x.toLowerCase().trim() === n);
+  if (rule.mode === 'patterns') {
+    return (rule.patterns ?? []).some((p) => { try { return new RegExp(p, 'i').test(name); } catch { return false; } });
+  }
+  return true;
 };
 
 const rows = db.prepare(
-  `SELECT m.chat_jid, COALESCE(m.chat_name, c.name) AS chat_name, m.sender_name, m.sender_jid,
-          m.ts, m.body, m.kind, m.from_me
+  `SELECT m.chat_jid, COALESCE(m.chat_name, c.name) AS chat_name,
+          COALESCE(m.chat_type, c.chat_type, 'group') AS chat_type,
+          m.sender_name, m.sender_jid, m.ts, m.body, m.kind, m.from_me
    FROM messages m LEFT JOIN chats c ON c.jid = m.chat_jid
    WHERE m.ts >= ? AND m.ts <= ? ORDER BY m.ts ASC`
 ).all(win.from, win.to);
@@ -104,9 +122,9 @@ const fmtTime = (ts) => {
 const groups = new Map();
 for (const r of rows) {
   const name = r.chat_name || r.chat_jid;
-  if (!allow(name)) continue;
+  if (!allow(r.chat_type, name)) continue;
   if (!groups.has(r.chat_jid)) {
-    groups.set(r.chat_jid, { jid: r.chat_jid, name, target: false, msgs: [] });
+    groups.set(r.chat_jid, { jid: r.chat_jid, name, type: r.chat_type, target: false, msgs: [] });
   }
   groups.get(r.chat_jid).msgs.push(r);
 }
@@ -144,6 +162,7 @@ for (const g of groups.values()) {
 
   out.push({
     group: g.name,
+    type: g.type,
     total_messages: g.msgs.length,
     participants_active: speakers,
     my_messages: g.msgs.filter((r) => r.from_me).length,
@@ -161,7 +180,8 @@ const summary = {
   report_label: label,
   window: { from_wib: fmtTime(win.from), to_wib: fmtTime(win.to), description: win.desc },
   generated_at_wib: fmtTime(NOW),
-  groups_monitored: watching ? { names: cfg.groups ?? [], patterns: cfg.patterns ?? [] } : 'SEMUA GRUP',
+  groups_monitored: WATCH,
+  total_by_type: out.reduce((acc, g) => { acc[g.type] = (acc[g.type] ?? 0) + g.total_messages; return acc; }, {}),
   total_groups_with_activity: out.length,
   total_messages: rows.length,
   bridge_last_connect: getState(db, 'last_connect'),
@@ -189,7 +209,7 @@ try {
 }
 
 if (!out.length) {
-  summary.note = 'TIDAK ADA pesan grup pada rentang waktu ini.';
+  summary.note = 'TIDAK ADA pesan pada rentang waktu ini.';
 }
 
 const target = arg('out');
