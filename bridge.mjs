@@ -239,7 +239,9 @@ function runDigestCli(args) {
 }
 
 async function handleCommand(sock, jid, body) {
-  const words = body.trim().toLowerCase().split(/\s+/);
+  // tolerate "/rekap", "Rekap", extra spaces
+  const cleaned = body.trim().replace(/^\/+/, '').replace(/\s+/g, ' ');
+  const words = cleaned.toLowerCase().split(' ');
   const cmd = words[0];
   const arg = words[1] ?? '';
 
@@ -405,7 +407,7 @@ async function start() {
         handledCmdIds.add(m.key.id);
         if (handledCmdIds.size > 500) handledCmdIds.clear();
         const cfgCmd = loadConfig().commands;
-        if (cfgCmd !== false && CMD_RE.test(body.trim())) {
+        if (cfgCmd !== false && CMD_RE.test(body.trim().replace(/^\/+/, ''))) {
           handleCommand(sock, jid, body).catch((e) => log('command failed:', e.message));
         }
       }

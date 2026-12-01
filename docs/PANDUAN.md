@@ -278,7 +278,7 @@ loginctl enable-linger "$USER"
 
 ### Tanya bot langsung dari WhatsApp
 
-Bot juga bisa dimintai rekap lewat chat **"Pesan ke diri sendiri"** (chat pribadi dengan nomor sendiri) — cukup kirim teks:
+Bot juga bisa dimintai rekap lewat chat **"Pesan ke diri sendiri"** (chat pribadi dengan nomor sendiri) — cukup kirim teks biasa. **Tidak perlu garis miring**, tapi `/rekap` juga diterima (huruf besar/kecil sama saja):
 
 | Kirim | Balasan |
 |---|---|
