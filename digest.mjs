@@ -35,6 +35,18 @@ function windowFor(l) {
 }
 
 let win = windowFor(label);
+
+// CATCH-UP GUARD: kalau job jalan jauh di luar jam yang diasumsikan label
+// (mis. job 'malam' 22:00 ke-rugi lalu dijalankan pagi hari), jendela bisa
+// terbalik (from > to) dan laporan selalu "0 pesan". Dalam kasus itu geser
+// awal jendela mundur 1 hari, dan tandai di deskripsi.
+if (!(win.from < win.to)) {
+  win = {
+    from: win.from - 86400000,
+    to: win.to,
+    desc: win.desc.replace('sore ini', 'kemarin') + ' (job jalan di luar jadwal; awal jendela dimundurkan 1 hari)',
+  };
+}
 const hoursArg = arg('hours');
 if (hoursArg) win = { from: NOW - Number(hoursArg) * 3600000, to: NOW, desc: `sejak ${hoursArg} jam lalu` };
 
@@ -197,7 +209,11 @@ try {
   const gaps = [];
   if (!lastConnTs) gaps.push('bridge belum pernah terhubung');
   else if (lastConnTs > win.to) gaps.push(`bridge baru terhubung ${fmtTime(lastConnTs)} (setelah jendela ini)`);
-  else if (lastConnTs > win.from + 5 * 60000) gaps.push(`perekaman baru aktif sejak ${fmtTime(lastConnTs)}`);
+  // only a first-ever recording start is a real gap; later reconnects are normal restarts
+  const firstRec = Number(getState(db, 'first_record') || 0);
+  if (firstRec && firstRec > win.from + 5 * 60000 && firstRec < win.to) {
+    gaps.push(`perekaman dimulai ${fmtTime(firstRec)}`);
+  }
   if (newest && newest < win.to - 30 * 60000) gaps.push(`pesan terakhir tersimpan ${fmtTime(newest)}`);
   const hb = Number(getState(db, 'heartbeat') || 0);
   const hbLag = hb ? Math.round((NOW - hb) / 60000) : null;
@@ -214,4 +230,41 @@ if (!out.length) {
 
 const target = arg('out');
 if (target) fs.writeFileSync(target, JSON.stringify(summary, null, 2));
-console.log(JSON.stringify(summary, null, 2));
+
+// --plain: WhatsApp-ready text without any LLM (for users who schedule this with system cron)
+if (args.includes('--plain')) {
+  const TYPE_LABEL = { group: 'grup', community: 'komunitas', channel: 'channel', personal: 'pribadi' };
+  const lines = [];
+  lines.push(`📋 *RINGKASAN CHAT — ${summary.window.to_wib}*`);
+  lines.push(`_${out.length} chat aktif · ${rows.length} pesan · ${summary.window.description}_`);
+  if (summary.coverage_warning) lines.push(`⚠️ _${summary.coverage_warning}_`);
+  lines.push('');
+
+  for (const g of out.slice(0, 10)) {
+    lines.push(`*${g.group}* (${TYPE_LABEL[g.type] ?? g.type} · ${g.total_messages} pesan)`);
+    const speakers = g.participants_active.slice(0, 5).join(', ');
+    if (speakers) lines.push(`aktif: ${speakers}`);
+    const last = g.transcript.slice(-3);
+    for (const m of last) lines.push(`• ${m.time} ${m.sender}: ${m.text.slice(0, 120)}`);
+    lines.push('');
+  }
+
+  const needReply = out.filter((g) => g.unanswered_count > 0)
+    .sort((a, b) => b.unanswered_count - a.unanswered_count).slice(0, 8);
+  lines.push('🔴 *BELUM DIJAWAB*');
+  if (!needReply.length) {
+    lines.push('Tidak ada pesan yang menunggu jawabanmu.');
+  } else {
+    for (const g of needReply) {
+      lines.push(`• *${g.group}* — ${g.unanswered_count} pesan sejak pesan terakhirmu${g.my_last_message_at ? ` (${g.my_last_message_at})` : ''}`);
+      for (const q of (g.questions_after_my_last_message ?? []).slice(0, 2)) {
+        lines.push(`   - ${q.sender} (${q.time}): ${q.text.slice(0, 100)}`);
+      }
+    }
+  }
+
+  if (!out.length) lines.push('_Tidak ada aktivitas chat pada rentang ini._');
+  console.log(lines.join('\n'));
+} else {
+  console.log(JSON.stringify(summary, null, 2));
+}

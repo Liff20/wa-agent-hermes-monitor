@@ -1,8 +1,19 @@
 #!/bin/bash
-# Posts a finished report to the user's own WhatsApp ("Pesan ke diri sendiri").
-# usage: send-report.sh /path/to/report.md
+# Kirim laporan ke WhatsApp pemilik akun ("Pesan ke diri sendiri").
+# usage: ./send-report.sh laporan.md
+#        node digest.mjs --label pagi --plain | ./send-report.sh -
 set -euo pipefail
-FILE="${1:?usage: send-report.sh <file>}"
+
+if [ "${1:-}" = "-" ] || [ -z "${1:-}" ]; then
+  TMP="$(mktemp -t wa-report)"
+  cat > "$TMP"
+  trap 'rm -f "$TMP"' EXIT
+  FILE="$TMP"
+else
+  FILE="$1"
+  [ -f "$FILE" ] || { echo "file tidak ditemukan: $FILE" >&2; exit 1; }
+fi
+
 curl -sS -X POST "http://127.0.0.1:8787/send" \
   -H 'Content-Type: text/plain; charset=utf-8' \
   --data-binary @"$FILE"

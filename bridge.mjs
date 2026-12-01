@@ -18,6 +18,9 @@ const QR_RAW = path.join(ROOT, 'qr-latest.txt');
 const LOG = path.join(ROOT, 'logs', 'bridge.log');
 
 const db = openDb();
+// Pause switch: touch .pause to stop connecting (cooldown after a 405/rate-limit,
+// or when the user wants monitoring off without uninstalling the LaunchAgent).
+if (fs.existsSync(path.join(ROOT, '.pause'))) process.exit(0);
 const log = (...a) => {
   const line = `[${new Date().toISOString()}] ${a.join(' ')}`;
   console.log(line);
@@ -72,15 +75,23 @@ function chatAllowed(type, name) {
   return true;
 }
 
-// Best name available for a chat: group metadata → chats table → pushName.
+// Best name available for a chat: group metadata → chats table → contact → LID→phone map → pushName.
 function chatNameOf(jid, m) {
   const g = groupCache.get(jid);
   if (g?.name) return g.name;
   const row = db.prepare(`SELECT name FROM chats WHERE jid=?`).get(jid);
   if (row?.name) return row.name;
   if (jid.endsWith('@g.us') || jid.endsWith('@newsletter')) return null;
-  const other = m?.pushName ? m.pushName : senderNameFor(jid, jid, null);
-  return other ?? null;
+  // personal chat: the chat name is the other party's name, not ours
+  const c = db.prepare(`SELECT name, notify, phone FROM contacts WHERE id=?`).get(jid);
+  if (c?.name || c?.notify) return c.name || c.notify;
+  if (c?.phone) return '+' + String(c.phone).replace(/@.*/, '');
+  const p = db.prepare(`SELECT name, phone FROM participants WHERE jid=? ORDER BY updated DESC LIMIT 1`).get(jid);
+  if (p?.name && !/^\d+$/.test(p.name)) return p.name;
+  if (p?.phone) return '+' + String(p.phone).replace(/@.*/, '');
+  if (m?.pushName) return m.pushName;
+  const num = String(jid).split('@')[0];
+  return jid.endsWith('@lid') ? 'ID ' + num : num;
 }
 
 function bodyOf(msg) {
@@ -243,6 +254,7 @@ async function start() {
       try { fs.rmSync(QR_PNG, { force: true }); fs.rmSync(QR_RAW, { force: true }); } catch {}
       setState(db, 'last_connect', new Date().toISOString());
       setState(db, 'heartbeat', Date.now());
+      if (!getState(db, 'first_record')) setState(db, 'first_record', Date.now());
       if (sock.user?.id) setState(db, 'my_jid', sock.user.id);
       const groups = await refreshGroups(sock);
       const cfg = loadConfig();
