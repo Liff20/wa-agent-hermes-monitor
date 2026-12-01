@@ -10,6 +10,7 @@ import QRCode from 'qrcode';
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
+import { spawn } from 'node:child_process';
 import { ROOT, openDb, upsertChat, insertMessage, setState, getState } from './db.mjs';
 
 const AUTH_DIR = path.join(ROOT, 'auth');
@@ -189,6 +190,7 @@ let reconnectDelay = 3000;
 let currentQR = null;
 let connected = false;
 let sockRef = null;
+let throttleHits = 0; // consecutive 405/428 refusals since the last successful connect
 
 // Outbox: reports are queued in SQLite and flushed whenever the socket is up,
 // so a report composed while the Mac slept still arrives once it reconnects.
@@ -250,6 +252,7 @@ async function start() {
       connected = true;
       sockRef = sock;
       currentQR = null;
+      throttleHits = 0;
       log('CONNECTED as', sock.user?.id);
       try { fs.rmSync(QR_PNG, { force: true }); fs.rmSync(QR_RAW, { force: true }); } catch {}
       setState(db, 'last_connect', new Date().toISOString());
@@ -262,8 +265,8 @@ async function start() {
       const watched = Object.entries(w).map(([k, v]) => `${k}:${v.mode}`).join(' | ');
       log('watching:', watched, '| groups known:', groups.length);
       flushOutbox().catch(() => {});
-      // refresh group metadata every 30 min
-      setInterval(() => refreshGroups(sock), 30 * 60 * 1000);
+      // refresh group metadata every 2h (heavy sync is what triggered WhatsApp's throttle)
+      setInterval(() => refreshGroups(sock), 2 * 60 * 60 * 1000);
     }
     if (connection === 'close') {
       connected = false;
@@ -275,6 +278,13 @@ async function start() {
         // Retrying every minute is what turns a short throttle into a long block,
         // so those codes get a slow, jittered backoff measured in minutes.
         const throttled = code === 405 || code === 428;
+        if (throttled) throttleHits++;
+        if (throttleHits >= 5) {
+          fs.writeFileSync(path.join(ROOT, '.pause'), `auto-paused ${new Date().toISOString()} after ${throttleHits} refusals (code ${code})\n`);
+          log(`AUTO-PAUSE: ${throttleHits} penolakan beruntun (kode ${code}) — berhenti mencoba. Hapus .pause untuk mencoba lagi nanti.`);
+          setTimeout(() => process.exit(0), 500);
+          return;
+        }
         const base = throttled ? 10 * 60 * 1000 : reconnectDelay;
         const jitter = Math.floor(Math.random() * (throttled ? 120000 : 3000));
         const wait = Math.min(base + jitter, throttled ? 60 * 60 * 1000 : 120000);
@@ -468,4 +478,15 @@ process.on('unhandledRejection', (e) => log('unhandledRejection', e?.message ?? 
 process.on('uncaughtException', (e) => log('uncaughtException', e?.stack ?? String(e)));
 
 log('bridge starting, db=', path.relative(ROOT, 'store.db'), 'last_connect=', getState(db, 'last_connect'));
+
+// macOS: keep the machine from sleeping while the bridge runs. Sleep/wake churn was
+// what made this session reconnect dozens of times a day and trip WhatsApp's limiter.
+if (process.platform === 'darwin') {
+  try {
+    const caf = spawn('caffeinate', ['-i', '-s', '-w', String(process.pid)], { stdio: 'ignore' });
+    caf.on('error', () => {});
+    log('caffeinate aktif (sistem tidak tidur selama bridge hidup)');
+  } catch { /* caffeinate optional */ }
+}
+
 start();
