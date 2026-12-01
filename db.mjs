@@ -56,6 +56,19 @@ export function openDb() {
       created  INTEGER,
       sent_at  INTEGER
     );
+    CREATE TABLE IF NOT EXISTS files (
+      msg_id      TEXT PRIMARY KEY,
+      chat_jid    TEXT,
+      chat_name   TEXT,
+      sender_name TEXT,
+      ts          INTEGER,
+      kind        TEXT,
+      mime        TEXT,
+      fname       TEXT,
+      path        TEXT,
+      size        INTEGER
+    );
+    CREATE INDEX IF NOT EXISTS idx_files_ts ON files(ts);
   `);
   // migration: phone column on participants (added after the first version)
   try { db.exec(`ALTER TABLE participants ADD COLUMN phone TEXT`); } catch { /* already there */ }

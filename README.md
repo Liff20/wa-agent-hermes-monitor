@@ -315,7 +315,44 @@ Kirim teks/file ke WhatsApp pemilik akun:
 ./send-report.sh reports/rekap.md      # {"ok":true,"queued_id":3,"sent_now":1}
 ```
 
-**Perintah lewat WhatsApp.** Bot menjawab pesan yang kamu kirim di chat "Pesan ke diri sendiri" (hanya dari akun sendiri); tanpa atau dengan garis miring sama saja (`rekap` = `/rekap`): `rekap`, `rekap kemarin`, `rekap 24`, `rekap pagi|sore|malam`, `status`, `bantuan`. Matikan dengan `"commands": false` di `config.json`. Balasannya memakai format `--plain` (tanpa LLM).
+**Perintah lewat WhatsApp.** Bot menjawab pesan yang kamu kirim di chat "Pesan ke diri sendiri" (hanya dari akun sendiri); tanpa atau dengan garis miring sama saja (`rekap` = `/rekap`): `rekap`, `rekap kemarin`, `rekap 24`, `rekap pagi|sore|malam`, `file`, `agenda`, `status`, `bantuan`. Matikan dengan `"commands": false` di `config.json`. Balasannya memakai format `--plain` (tanpa LLM).
+
+### Lampiran otomatis
+
+Media yang masuk diunduh dan disimpan ke folder berkas — struktur default:
+
+```
+~/Documents/WA Files/<YYYY-MM-DD>/<Nama Chat>/<jam>-<pengirim>-<namafile>
+```
+
+```json
+"files": {
+  "enabled": true,
+  "dir": "~/Documents/WA Files",
+  "max_mb": 100,
+  "types": ["document", "image", "video", "audio"],
+  "org": "date"
+}
+```
+
+`org`: `date` (per tanggal lalu per chat) atau `flat` (semua di satu folder). Metadata tersimpan di tabel `files`; laporan harian menampilkan bagian **📎 Berkas**, dan perintah WhatsApp `file` / `file kemarin` menampilkannya.
+
+Hanya berlaku untuk pesan **baru** — lampiran lama tidak bisa diunduh ulang karena WhatsApp tidak menyimpan kunci dekripsinya.
+
+### Agenda & Google Calendar
+
+`events.mjs` mengekstrak acara dari pesan secara **deterministik** (regex tanggal/jam + kata kunci acara), bukan tebakan LLM:
+
+```bash
+node events.mjs --days 5              # kandidat 5 hari terakhir → JSON
+node events.mjs --ics agenda.ics      # sekaligus tulis file .ics
+node events.mjs --days 5 --push       # kirim yang confidence "tinggi" ke Google Calendar
+node events.mjs --days 5 --push --all # sertakan yang jamnya belum pasti
+```
+
+Lewat WhatsApp: `agenda` (daftar kandidat) dan `agenda simpan` (kirim ke Google Calendar, hanya yang 🟢).
+
+Push memakai token OAuth Hermes (`~/.hermes/google_token.json`) lewat skill `google-workspace`; tidak ada event ganda karena pasangan `start|judul` dicatat di tabel `state`.
 
 Cek kesehatan:
 

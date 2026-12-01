@@ -286,6 +286,9 @@ Bot juga bisa dimintai rekap lewat chat **"Pesan ke diri sendiri"** (chat pribad
 | `rekap kemarin` | ringkasan hari sebelumnya |
 | `rekap 24` | 24 jam terakhir |
 | `rekap pagi` / `sore` / `malam` | sesuai jendela laporan |
+| `file` / `file kemarin` | berkas yang dikirim di chat (lihat §8b) |
+| `agenda` | acara terdeteksi dari pesan, siap ditautkan ke kalender |
+| `agenda simpan` | kirim acara (yang tanggal+jamnya jelas) ke Google Calendar |
 | `status` | kondisi koneksi, heartbeat, jumlah pesan |
 | `bantuan` | daftar perintah |
 
@@ -294,6 +297,45 @@ Bot juga bisa dimintai rekap lewat chat **"Pesan ke diri sendiri"** (chat pribad
 Matikan fitur ini dengan `"commands": false` di `config.json` (berlaku langsung, tanpa restart).
 
 Balasan memakai format `--plain` — cepat dan tanpa biaya AI. Untuk ringkasan naratif (topik, keputusan, siapa yang perlu direspon), tetap pakai jadwal laporan di §6b.
+
+### 8b. Lampiran: dikumpulkan otomatis
+
+Setiap dokumen/gambar/video/audio yang masuk diunduh dan disimpan:
+
+```
+~/Documents/WA Files/2026-12-01/<Nama Chat>/<jam>-<pengirim>-<namafile>
+```
+
+Atur di `config.json`:
+
+```json
+"files": {
+  "enabled": true,
+  "dir": "~/Documents/WA Files",
+  "max_mb": 100,
+  "types": ["document", "image", "video", "audio"],
+  "org": "date"
+}
+```
+
+- `org: "date"` → subfolder per tanggal lalu per chat. `"flat"` → semua langsung di `dir`.
+- `max_mb` mencegah unduhan besar tak sengaja.
+- Berlaku untuk pesan **baru**; lampiran lama tidak bisa ditarik ulang.
+- Cek lewat WhatsApp: `file` atau `file kemarin`.
+
+### 8c. Agenda → Google Calendar
+
+`events.mjs` membaca pesan dan mengekstrak acara (tanggal + jam + kata kunci seperti rapat/undangan/workshop). Ini cocok untuk pertanyaan "ada acara apa minggu ini".
+
+```bash
+node events.mjs --days 5                 # lihat kandidat (JSON)
+node events.mjs --days 5 --ics agenda.ics # ekspor file .ics (impor manual)
+node events.mjs --days 5 --push           # kirim ke Google Calendar
+```
+
+Lewat WhatsApp: `agenda` untuk melihat, `agenda simpan` untuk mengirim. Hanya acara bertanda 🟢 (tanggal **dan** jam jelas) yang dikirim — yang 🟡 dilewati supaya kalender tidak penuh tebakan.
+
+Syarat: token Google sudah terpasang (`~/.hermes/google_token.json`). Kalau belum, jalankan setup skill `google-workspace` sekali.
 
 ---
 

@@ -125,6 +125,23 @@ const rows = db.prepare(
    WHERE m.ts >= ? AND m.ts <= ? ORDER BY m.ts ASC`
 ).all(win.from, win.to);
 
+// lampiran dalam jendela ini
+let fileRows = [];
+try {
+  fileRows = db.prepare(`SELECT chat_jid, chat_name, sender_name, ts, kind, fname, path, size
+                         FROM files WHERE ts >= ? AND ts <= ? ORDER BY ts ASC`).all(win.from, win.to);
+} catch { /* tabel files belum ada di DB lama */ }
+const filesByChat = new Map();
+const fileTime = (ts) => {
+  const d = new Date(ts + TZ_OFFSET_MIN * 60000);
+  const p = (n) => String(n).padStart(2, '0');
+  return `${p(d.getUTCDate())}/${p(d.getUTCMonth() + 1)} ${p(d.getUTCHours())}:${p(d.getUTCMinutes())}`;
+};
+for (const f of fileRows) {
+  if (!filesByChat.has(f.chat_jid)) filesByChat.set(f.chat_jid, []);
+  filesByChat.get(f.chat_jid).push({ time: fileTime(f.ts), sender: f.sender_name, kind: f.kind, name: f.fname, size_kb: Math.round((f.size ?? 0) / 1024), path: f.path });
+}
+
 const fmtTime = (ts) => {
   const d = new Date(ts + TZ_OFFSET_MIN * 60000);
   const pad = (n) => String(n).padStart(2, '0');
@@ -176,6 +193,7 @@ for (const g of groups.values()) {
     group: g.name,
     type: g.type,
     total_messages: g.msgs.length,
+    files: filesByChat.get(g.jid) ?? [],
     participants_active: speakers,
     my_messages: g.msgs.filter((r) => r.from_me).length,
     my_last_message_at: lastMine ? fmtTime(lastMine.ts) : null,
@@ -196,6 +214,7 @@ const summary = {
   total_by_type: out.reduce((acc, g) => { acc[g.type] = (acc[g.type] ?? 0) + g.total_messages; return acc; }, {}),
   total_groups_with_activity: out.length,
   total_messages: rows.length,
+  total_files: fileRows.length,
   bridge_last_connect: getState(db, 'last_connect'),
   groups: out,
 };
@@ -246,6 +265,15 @@ if (args.includes('--plain')) {
     if (speakers) lines.push(`aktif: ${speakers}`);
     const last = g.transcript.slice(-3);
     for (const m of last) lines.push(`• ${m.time} ${m.sender}: ${m.text.slice(0, 120)}`);
+    lines.push('');
+  }
+
+  if (fileRows.length) {
+    lines.push(`📎 *BERKAS (${fileRows.length})*`);
+    for (const f of fileRows.slice(0, 12)) {
+      lines.push(`• ${f.fname} — ${f.chat_name ?? '-'} · ${f.sender_name ?? '-'} · ${Math.round((f.size ?? 0) / 1024)} KB · ${fileTime(f.ts)}`);
+    }
+    if (fileRows.length > 12) lines.push(`… dan ${fileRows.length - 12} berkas lainnya`);
     lines.push('');
   }
 

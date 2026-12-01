@@ -5,8 +5,10 @@ import makeWASocket, {
   DisconnectReason,
   fetchLatestBaileysVersion,
   fetchLatestWaWebVersion,
+  downloadMediaMessage,
   Browsers,
 } from '@whiskeysockets/baileys';
+import pino from 'pino';
 import QRCode from 'qrcode';
 import http from 'node:http';
 import fs from 'node:fs';
@@ -116,6 +118,84 @@ function bodyOf(msg) {
 }
 
 const groupCache = new Map(); // jid -> { name, participants: Map(jid->name) }
+
+// ---------- attachment collection ----------
+const silentLogger = pino({ level: 'silent' });
+const FILES_DEFAULT = {
+  enabled: true,
+  dir: path.join(process.env.HOME || '.', 'Documents', 'WA Files'),
+  max_mb: 100,
+  types: ['document', 'image', 'video', 'audio'],
+  org: 'date', // "date" = <dir>/<YYYY-MM-DD>/<chat>/file · "flat" = <dir>/file
+};
+function filesCfg() {
+  const c = loadConfig().files;
+  if (c === false) return { ...FILES_DEFAULT, enabled: false };
+  const merged = { ...FILES_DEFAULT, ...(c || {}) };
+  if (merged.dir?.startsWith('~')) merged.dir = path.join(process.env.HOME || '', merged.dir.slice(1));
+  return merged;
+}
+const sanitize = (s) => String(s ?? '').replace(/[/\\:*?"<>|]+/g, '_').replace(/\s+/g, ' ').trim().slice(0, 80) || 'x';
+
+function mediaInfo(msg) {
+  const m = msg?.ephemeralMessage?.message ?? msg?.viewOnceMessage?.message ?? msg?.viewOnceMessageV2?.message ?? msg;
+  if (m?.documentMessage) return { kind: 'document', mime: m.documentMessage.mimetype, fname: m.documentMessage.fileName };
+  if (m?.imageMessage) return { kind: 'image', mime: m.imageMessage.mimetype, fname: null };
+  if (m?.videoMessage) return { kind: 'video', mime: m.videoMessage.mimetype, fname: null };
+  if (m?.audioMessage) return { kind: 'audio', mime: m.audioMessage.mimetype, fname: null };
+  return null;
+}
+
+let mediaQueue = Promise.resolve();
+function queueMedia(fn) {
+  mediaQueue = mediaQueue.then(fn).catch((e) => log('media queue error:', e.message));
+}
+
+const EXT_BY_MIME = {
+  'image/jpeg': '.jpg', 'image/png': '.png', 'image/webp': '.webp',
+  'video/mp4': '.mp4', 'audio/ogg': '.ogg', 'audio/mpeg': '.mp3',
+  'application/pdf': '.pdf', 'application/zip': '.zip',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document': '.docx',
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': '.xlsx',
+  'application/vnd.openxmlformats-officedocument.presentationml.presentation': '.pptx',
+};
+
+async function saveMedia(sock, m, ctx) {
+  const cfg = filesCfg();
+  if (!cfg.enabled) return;
+  const info = mediaInfo(m.message);
+  if (!info || !cfg.types.includes(info.kind)) return;
+  try {
+    const buf = await downloadMediaMessage(m, 'buffer', {}, { logger: silentLogger, reuploadRequest: sock.updateMediaMessage });
+    if (!buf?.length) return;
+    if (buf.length > cfg.max_mb * 1024 * 1024) {
+      log('media dilewati (terlalu besar):', info.kind, Math.round(buf.length / 1048576) + 'MB');
+      return;
+    }
+    const d = new Date(ctx.ts + 7 * 3600000);
+    const ymd = d.toISOString().slice(0, 10);
+    const hhmm = d.toISOString().slice(11, 16).replace(':', '-');
+    let fname = info.fname || `${info.kind}-${hhmm}`;
+    if (!/\.[a-z0-9]{2,5}$/i.test(fname)) fname += EXT_BY_MIME[info.mime] || '';
+    const rel = cfg.org === 'flat' ? '' : path.join(ymd, sanitize(ctx.chatName || ctx.chatJid));
+    const dir = path.join(cfg.dir, rel);
+    fs.mkdirSync(dir, { recursive: true });
+    const base = path.join(dir, `${hhmm}-${sanitize(ctx.senderName)}-${sanitize(fname)}`);
+    let target = base;
+    for (let i = 1; fs.existsSync(target); i++) {
+      const e = path.extname(base);
+      target = base.slice(0, -(e.length || 0)) + `-${i}` + e;
+    }
+    fs.writeFileSync(target, buf);
+    db.prepare(`INSERT OR IGNORE INTO files (msg_id, chat_jid, chat_name, sender_name, ts, kind, mime, fname, path, size)
+                VALUES (?,?,?,?,?,?,?,?,?,?)`)
+      .run(m.key.id, ctx.chatJid, ctx.chatName ?? null, ctx.senderName ?? null, ctx.ts,
+        info.kind, info.mime ?? null, path.basename(target), target, buf.length);
+    log('berkas disimpan:', path.relative(cfg.dir, target), Math.round(buf.length / 1024) + 'KB');
+  } catch (e) {
+    log('gagal unduh media:', info.kind, e.message);
+  }
+}
 
 async function refreshGroups(sock) {
   try {
@@ -227,7 +307,7 @@ function selfJid() {
 // ---------- chat commands (ask the bot from WhatsApp, "Pesan ke diri sendiri") ----------
 const WIB = 7 * 3600000;
 const wibYmd = (ms) => new Date(ms + WIB).toISOString().slice(0, 10);
-const CMD_RE = /^(rekap|status|bantuan|help|menu)\b/i;
+const CMD_RE = /^(rekap|status|bantuan|help|menu|file|berkas|agenda)\b/i;
 const handledCmdIds = new Set();
 
 function runDigestCli(args) {
@@ -266,8 +346,72 @@ async function handleCommand(sock, jid, body) {
       '• `rekap kemarin`\n' +
       '• `rekap 24` — 24 jam terakhir\n' +
       '• `rekap pagi` / `sore` / `malam`\n' +
+      '• `file` / `file kemarin` — berkas yang dikirim\n' +
       '• `status` — kondisi monitor\n\n' +
       '_Kirim di chat ini ("Pesan ke diri sendiri"). Bot hanya menjawab pesan dari akunmu sendiri._' });
+    return;
+  }
+
+  if (cmd === 'agenda') {
+    const days = Number(arg) > 0 ? Math.min(Number(arg), 14) : 3;
+    if (arg === 'simpan') {
+      const res = await new Promise((resolve) => {
+        execFile(process.execPath, [path.join(ROOT, 'events.mjs'), '--days', '5', '--push'],
+          { cwd: ROOT, maxBuffer: 16 * 1024 * 1024, timeout: 120000 },
+          (err, stdout, stderr) => resolve(err ? { error: err.message + ' ' + String(stderr).slice(0, 200) } : JSON.parse(stdout || '{}')));
+      });
+      const text = res.error
+        ? `❌ Gagal menyimpan: ${res.error}`
+        : `✅ *Agenda → Google Calendar*\n` +
+          `dibuat: ${res.dibuat} · gagal: ${res.gagal} · kandidat: ${res.kandidat}\n` +
+          (res.detail ?? []).slice(0, 5).map((d) => `${d.ok ? '✅' : '❌'} ${d.title}`).join('\n');
+      await sock.sendMessage(jid, { text });
+      return;
+    }
+    const json = await new Promise((resolve) => {
+      execFile(process.execPath, [path.join(ROOT, 'events.mjs'), '--days', String(days)],
+        { cwd: ROOT, maxBuffer: 16 * 1024 * 1024, timeout: 60000 },
+        (err, stdout) => resolve(err ? null : stdout));
+    });
+    if (!json) {
+      await sock.sendMessage(jid, { text: '❌ Gagal membaca agenda.' });
+      return;
+    }
+    let data;
+    try { data = JSON.parse(json); } catch { data = { events: [] }; }
+    if (!data.events?.length) {
+      await sock.sendMessage(jid, { text: `📅 Tidak ada acara terdeteksi dari ${days} hari pesan terakhir.` });
+      return;
+    }
+    const lines = [`📅 *AGENDA terdeteksi* (${data.events.length})`, '_dari pesan masuk, bukan input manual_', ''];
+    for (const e of data.events.slice(0, 12)) {
+      const dot = e.confidence === 'tinggi' ? '🟢' : '🟡';
+      lines.push(`${dot} *${e.start_wib}*`);
+      lines.push(`   ${e.title.slice(0, 90)}`);
+      lines.push(`   _${e.chat}${e.location ? ' · ' + e.location : ''}_`);
+    }
+    lines.push('', '🟢 tanggal+jam jelas · 🟡 jam belum pasti', '', 'Simpan ke Google Calendar: kirim `agenda simpan`');
+    await sock.sendMessage(jid, { text: lines.join('\n') });
+    return;
+  }
+
+  if (cmd === 'file' || cmd === 'berkas') {
+    const day = arg === 'kemarin' ? wibYmd(Date.now() - 86400000) : wibYmd(Date.now());
+    const start = Date.parse(day + 'T00:00:00+07:00');
+    const rows = db.prepare(`SELECT chat_name, sender_name, fname, size, ts FROM files WHERE ts >= ? AND ts < ? ORDER BY ts ASC`)
+      .all(start, start + 86400000);
+    if (!rows.length) {
+      await sock.sendMessage(jid, { text: `📎 Tidak ada berkas tercatat untuk ${day}.` });
+      return;
+    }
+    const cfg = filesCfg();
+    const lines = [`📎 *BERKAS ${day}* (${rows.length})`, `_folder: ${cfg.dir}_`, ''];
+    for (const r of rows.slice(0, 25)) {
+      const hhmm = new Date(r.ts + WIB).toISOString().slice(11, 16);
+      lines.push(`• ${hhmm} ${r.fname} — ${r.chat_name ?? '-'} · ${r.sender_name ?? '-'} · ${Math.round((r.size ?? 0) / 1024)} KB`);
+    }
+    if (rows.length > 25) lines.push(`… dan ${rows.length - 25} berkas lainnya`);
+    await sock.sendMessage(jid, { text: lines.join('\n') });
     return;
   }
 
@@ -402,6 +546,12 @@ async function start() {
       });
       upsertChat(db, jid, cname, jid.endsWith('@g.us'), ctype);
 
+      // Lampiran: unduh & simpan ke folder berkas (antre agar tidak membebani socket)
+      if (mediaInfo(m.message)) {
+        const sname = senderNameFor(jid, sender, m.pushName);
+        queueMedia(() => saveMedia(sock, m, { chatJid: jid, chatName: cname, senderName: sname, ts }));
+      }
+
       // Chat commands: only from the owner's own "message yourself" chat, never from others.
       if (jid === selfJid() && m.key?.fromMe && !handledCmdIds.has(m.key.id)) {
         handledCmdIds.add(m.key.id);
@@ -527,12 +677,26 @@ http.createServer(async (req, res) => {
     const chunks = [];
     for await (const c of req) chunks.push(c);
     const raw = Buffer.concat(chunks).toString('utf8');
-    let text = raw, jid = null;
+    let text = raw, jid = null, doc = null;
     try {
       const j = JSON.parse(raw);
-      if (typeof j === 'object' && j !== null) { text = j.text ?? ''; jid = j.jid ?? null; }
-    } catch { /* plain text body is fine */ }
+      if (typeof j === 'object' && j !== null) { text = j.text ?? ''; jid = j.jid ?? null; doc = j.document ?? null; }
+    } catch { }
     const to = jid || selfJid();
+    if (doc && to) {
+      if (!sockRef || !connected) {
+        res.writeHead(503, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ ok: false, error: 'bridge not connected' }));
+      }
+      try {
+        await sockRef.sendMessage(to, { document: { url: doc }, fileName: path.basename(doc) });
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ ok: true, sent: 'document', to, file: path.basename(doc) }));
+      } catch (e) {
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ ok: false, error: e.message }));
+      }
+    }
     if (!text.trim() || !to) {
       res.writeHead(400, { 'Content-Type': 'application/json' });
       return res.end(JSON.stringify({ ok: false, error: 'text and target are required' }));
