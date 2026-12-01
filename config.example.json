@@ -5,6 +5,13 @@
     "channel":   { "mode": "none" },
     "personal":  { "mode": "none" }
   },
+  "files": {
+    "enabled": true,
+    "dir": "~/Documents/WA Files",
+    "max_mb": 100,
+    "types": ["document", "image", "video", "audio"],
+    "org": "date"
+  },
   "commands": true,
   "report_target": "self"
 }
