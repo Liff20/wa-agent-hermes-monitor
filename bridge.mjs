@@ -271,8 +271,16 @@ async function start() {
       const loggedOut = code === DisconnectReason.loggedOut;
       log('DISCONNECTED code=', code, 'loggedOut=', loggedOut);
       if (!loggedOut) {
-        setTimeout(start, reconnectDelay);
-        reconnectDelay = Math.min(reconnectDelay * 2, 60000);
+        // 405/428 = WhatsApp refuses the handshake (rate limit / abuse guard).
+        // Retrying every minute is what turns a short throttle into a long block,
+        // so those codes get a slow, jittered backoff measured in minutes.
+        const throttled = code === 405 || code === 428;
+        const base = throttled ? 10 * 60 * 1000 : reconnectDelay;
+        const jitter = Math.floor(Math.random() * (throttled ? 120000 : 3000));
+        const wait = Math.min(base + jitter, throttled ? 60 * 60 * 1000 : 120000);
+        reconnectDelay = Math.min(reconnectDelay * 2, throttled ? 60 * 60 * 1000 : 120000);
+        log('reconnect in', Math.round(wait / 1000), 's');
+        setTimeout(start, wait);
       } else {
         log('LOGGED_OUT — scan QR again (auth dir cleared)');
         fs.rmSync(AUTH_DIR, { recursive: true, force: true });
