@@ -4,6 +4,7 @@ import makeWASocket, {
   useMultiFileAuthState,
   DisconnectReason,
   fetchLatestBaileysVersion,
+  fetchLatestWaWebVersion,
   Browsers,
 } from '@whiskeysockets/baileys';
 import QRCode from 'qrcode';
@@ -225,7 +226,17 @@ function selfJid() {
 
 async function start() {
   const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
-  const { version } = await fetchLatestBaileysVersion();
+  // The version baked into Baileys goes stale within days; WhatsApp then answers the
+  // handshake with 405 before issuing a QR. Always prefer the version WhatsApp Web
+  // serves right now, and only fall back to the baked-in one if that lookup fails.
+  let version;
+  try {
+    ({ version } = await fetchLatestWaWebVersion());
+    log('WA version (live):', version.join('.'));
+  } catch (e) {
+    ({ version } = await fetchLatestBaileysVersion());
+    log('WA version (fallback, live lookup failed):', version.join('.'), '-', e.message);
+  }
   const sock = makeWASocket({
     version,
     auth: state,
