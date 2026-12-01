@@ -1,6 +1,6 @@
 {
   "name": "whatsapp-monitor",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "description": "Monitor WhatsApp groups into SQLite with scheduled digests",
   "main": "bridge.mjs",
   "scripts": {

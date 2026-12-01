@@ -133,7 +133,8 @@ Kode yang akan muncul di `logs/bridge.log`:
 | `515` | restart setelah pairing berhasil | normal, abaikan |
 | `408` | timeout / koneksi diambil alih | reconnect otomatis |
 | `440` | **sesi bentrok** — dua proses memakai `auth/` sama | matikan duplikat (`pgrep -fl bridge.mjs`) |
-| `428` | handshake ditolak | restart sekali; kalau berulang, log error lengkap |
+| `428` | handshake ditolak | restart sekali; kalau berulang, cek versi live di log |
+| `405` | versi protokol usang **atau** akun diblokir untuk perangkat tertaut baru | sejak v1.1.1 versi live dipakai otomatis; kalau tetap, tes link lewat browser |
 | `401`/`loggedOut` | perangkat di-unlink dari HP | scan QR ulang |
 
 ### Model konkurensi

@@ -296,7 +296,8 @@ loginctl enable-linger "$USER"
 | Gejala | Penyebab | Solusi |
 |---|---|---|
 | `Couldn't Link Device` | QR sudah kedaluwarsa | pakai halaman `http://127.0.0.1:8787`, jangan gambar statis |
-| `405 Connection Failure` berulang | WhatsApp menolak koneksi sementara (rate limit) | `touch .pause`, tunggu 30–60 menit, lalu `rm .pause` dan jalankan ulang. Kalau tetap: cek menu **Perangkat Tertaut** di HP — kalau entri bot hilang, scan QR lagi |
+| `405 Connection Failure` muncul **sebelum** QR dibuat | Versi protokol klien usang — WhatsApp menolak handshake kalau versi di bawah minimum | Sejak v1.1.1 bridge otomatis memakai versi live (`WA version (live): …` di log). Kalau log menunjukkan `fallback`, cek koneksi internet lalu jalankan ulang |
+| `405` tetap muncul walau versi live dipakai, sesi baru, dan jaringan berbeda | Akun diblokir untuk pendaftaran perangkat tertaut | Tes: tautkan `web.whatsapp.com` di browser mesin yang sama. Kalau browser berhasil → laporkan sebagai bug klien. Kalau browser juga gagal → tunggu 24–72 jam, atau pakai nomor lain untuk bot |
 | `428` berulang tanpa QR | handshake ditolak | restart sekali; kalau berulang, tunggu 15 menit |
 | `440` berulang | dua proses memakai `auth/` sama | `pgrep -fl bridge.mjs` → sisakan satu proses |
 | `515` sekali saat connect | normal setelah pairing | abaikan |
