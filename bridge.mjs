@@ -11,7 +11,7 @@ import QRCode from 'qrcode';
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
+import { spawn, execFile } from 'node:child_process';
 import { ROOT, openDb, upsertChat, insertMessage, setState, getState } from './db.mjs';
 
 const AUTH_DIR = path.join(ROOT, 'auth');
@@ -224,6 +224,68 @@ function selfJid() {
   return num ? `${num}@s.whatsapp.net` : null;
 }
 
+// ---------- chat commands (ask the bot from WhatsApp, "Pesan ke diri sendiri") ----------
+const WIB = 7 * 3600000;
+const wibYmd = (ms) => new Date(ms + WIB).toISOString().slice(0, 10);
+const CMD_RE = /^(rekap|status|bantuan|help|menu)\b/i;
+const handledCmdIds = new Set();
+
+function runDigestCli(args) {
+  return new Promise((resolve) => {
+    execFile(process.execPath, [path.join(ROOT, 'digest.mjs'), ...args, '--plain'],
+      { cwd: ROOT, maxBuffer: 16 * 1024 * 1024, timeout: 60000 },
+      (err, stdout) => resolve(err ? `❌ Gagal menyusun rekap: ${err.message}` : stdout.trim()));
+  });
+}
+
+async function handleCommand(sock, jid, body) {
+  const words = body.trim().toLowerCase().split(/\s+/);
+  const cmd = words[0];
+  const arg = words[1] ?? '';
+
+  if (cmd === 'status') {
+    const total = db.prepare('SELECT COUNT(*) c FROM messages').get().c;
+    const todayStart = Date.UTC(...wibYmd(Date.now()).split('-').map((x, i) => i === 1 ? +x - 1 : +x)) - WIB;
+    const today = db.prepare('SELECT COUNT(*) c FROM messages WHERE ts >= ?').get(todayStart).c;
+    const hb = Number(getState(db, 'heartbeat') || 0);
+    await sock.sendMessage(jid, { text:
+      `📊 *Status monitor*\n` +
+      `koneksi: ${connected ? 'tersambung ✅' : 'terputus ❌'}\n` +
+      `heartbeat: ${hb ? Math.round((Date.now() - hb) / 60000) + ' menit lalu' : '-'}\n` +
+      `database: ${total} pesan · ${today} hari ini\n` +
+      `terakhir terhubung: ${getState(db, 'last_connect') ?? '-'}` });
+    return;
+  }
+
+  if (cmd === 'bantuan' || cmd === 'help' || cmd === 'menu') {
+    await sock.sendMessage(jid, { text:
+      '🤖 *Perintah yang bisa kamu kirim di sini*\n\n' +
+      '• `rekap` — ringkasan hari ini\n' +
+      '• `rekap kemarin`\n' +
+      '• `rekap 24` — 24 jam terakhir\n' +
+      '• `rekap pagi` / `sore` / `malam`\n' +
+      '• `status` — kondisi monitor\n\n' +
+      '_Kirim di chat ini ("Pesan ke diri sendiri"). Bot hanya menjawab pesan dari akunmu sendiri._' });
+    return;
+  }
+
+  // rekap ...
+  let args;
+  if (arg === 'kemarin') {
+    const y = wibYmd(Date.now() - 86400000);
+    args = ['--from', `${y} 00:00`, '--to', `${y} 23:59`];
+  } else if (arg === '24' || arg === '24jam') {
+    args = ['--hours', '24'];
+  } else if (['pagi', 'sore', 'malam'].includes(arg)) {
+    args = ['--label', arg];
+  } else {
+    args = ['--from', `${wibYmd(Date.now())} 00:00`];
+  }
+
+  const text = await runDigestCli(args);
+  await sock.sendMessage(jid, { text });
+}
+
 async function start() {
   const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
   // The version baked into Baileys goes stale within days; WhatsApp then answers the
@@ -337,6 +399,16 @@ async function start() {
         from_me: !!m.key.fromMe,
       });
       upsertChat(db, jid, cname, jid.endsWith('@g.us'), ctype);
+
+      // Chat commands: only from the owner's own "message yourself" chat, never from others.
+      if (jid === selfJid() && m.key?.fromMe && !handledCmdIds.has(m.key.id)) {
+        handledCmdIds.add(m.key.id);
+        if (handledCmdIds.size > 500) handledCmdIds.clear();
+        const cfgCmd = loadConfig().commands;
+        if (cfgCmd !== false && CMD_RE.test(body.trim())) {
+          handleCommand(sock, jid, body).catch((e) => log('command failed:', e.message));
+        }
+      }
     }
   });
 

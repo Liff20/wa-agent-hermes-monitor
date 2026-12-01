@@ -315,6 +315,8 @@ Kirim teks/file ke WhatsApp pemilik akun:
 ./send-report.sh reports/rekap.md      # {"ok":true,"queued_id":3,"sent_now":1}
 ```
 
+**Perintah lewat WhatsApp.** Bot menjawab pesan yang kamu kirim di chat "Pesan ke diri sendiri" (hanya dari akun sendiri): `rekap`, `rekap kemarin`, `rekap 24`, `rekap pagi|sore|malam`, `status`, `bantuan`. Matikan dengan `"commands": false` di `config.json`. Balasannya memakai format `--plain` (tanpa LLM).
+
 Cek kesehatan:
 
 ```bash

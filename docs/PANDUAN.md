@@ -276,6 +276,25 @@ loginctl enable-linger "$USER"
 
 `--label`: `pagi` (sejak 22:00 kemarin), `sore` (24 jam terakhir), `malam` (sejak 16:00 hari ini).
 
+### Tanya bot langsung dari WhatsApp
+
+Bot juga bisa dimintai rekap lewat chat **"Pesan ke diri sendiri"** (chat pribadi dengan nomor sendiri) — cukup kirim teks:
+
+| Kirim | Balasan |
+|---|---|
+| `rekap` | ringkasan hari ini: per chat, jumlah pesan, siapa yang belum dijawab |
+| `rekap kemarin` | ringkasan hari sebelumnya |
+| `rekap 24` | 24 jam terakhir |
+| `rekap pagi` / `sore` / `malam` | sesuai jendela laporan |
+| `status` | kondisi koneksi, heartbeat, jumlah pesan |
+| `bantuan` | daftar perintah |
+
+**Hanya pesan dari akunmu sendiri yang dijawab** — bot tidak akan pernah membalas orang lain, jadi tidak bisa dipakai orang luar untuk mengorek isi chat.
+
+Matikan fitur ini dengan `"commands": false` di `config.json` (berlaku langsung, tanpa restart).
+
+Balasan memakai format `--plain` — cepat dan tanpa biaya AI. Untuk ringkasan naratif (topik, keputusan, siapa yang perlu direspon), tetap pakai jadwal laporan di §6b.
+
 ---
 
 ## 9. Keamanan & privasi — baca sebelum dipakai
